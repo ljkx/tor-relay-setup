@@ -200,6 +200,29 @@ func SplitPolicy(text string) []string {
 	return out
 }
 
+// NormalizeRules returns extra rules for in front of tor's reduced or default
+// policy in tor's canonical form. A catch-all does not belong there: nothing
+// of tor's policy would be left.
+func NormalizeRules(entries []string) ([]string, error) {
+	var errs []error
+	out := make([]string, 0, len(entries))
+	for i, e := range entries {
+		r, err := ParsePolicyRule(e)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("line %d: %w", i+1, err))
+			continue
+		}
+		out = append(out, r.String())
+	}
+	if len(errs) == 0 && closesPolicy(out) {
+		errs = append(errs, errors.New("a catch-all rule replaces tor's policy: use a custom policy for that"))
+	}
+	if err := errors.Join(errs...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // NormalizePolicy parses and validates entries and returns them in tor's
 // canonical form. A custom policy must end with "reject *:*" (or
 // "accept *:*"): without a final catch-all tor would prepend the entries

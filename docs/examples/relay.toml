@@ -24,6 +24,7 @@ provider_permission = false
 policy = "reduced"        # reduced (tor's ReducedExitPolicy) | web (80, 443) | default | custom
 # custom_policy = ["accept *:22", "accept *:443", "reject *:*"]   # policy = "custom"; first match wins,
                           # end with reject *:* (accept/reject ADDR:PORT, ADDR: * *4 *6 private 10.0.0.0/8 [2001:db8::]/32)
+# extra_rules = ["reject 203.0.113.0/24:*"]   # go in front of policy "reduced" or "default"
 ipv6_exit = true
 unbound = true
 lock_resolv_conf = false
@@ -33,13 +34,14 @@ notice = false            # serve an exit notice page on port 80 (tor's DirPort 
 mode = "generate"         # none | generate | import
 key_name = "relay-family"
 import_key = ""           # /root/NAME.secret_family_key when mode = "import"
-family_id = ""            # only if NAME.public_family_id is not next to the key
+family_id = ""            # optional: refuse import_key unless it has this FamilyId
 
 [bandwidth]
 mode = "steady"           # steady | manual | accounting | none
 monthly_quota = "10TB"    # decimal, as providers bill; TiB/GiB for binary
 headroom_percent = 10
 billing = "sum"           # sum (in+out) | out | max (each direction)
+# accounting_start = "month 15 00:00"   # the day your provider's traffic period starts; empty is the 1st
 rate_mbit = 0             # manual mode
 burst_mbit = 0
 

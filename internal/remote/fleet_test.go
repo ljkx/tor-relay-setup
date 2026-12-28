@@ -1,7 +1,9 @@
 package remote
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,15 +26,18 @@ func TestControlMasterArgs(t *testing.T) {
 	fake := host.NewFake()
 	f := &Fleet{Host: fake, Out: &strings.Builder{}, Multiplex: true}
 	c := f.ssh("root@relay-1", "true", false)
-	if len(c.Args) != 11 {
+	if len(c.Args) != 15 {
 		t.Fatalf("argv = %q", c.Args)
 	}
 	dir := strings.TrimSuffix(strings.TrimPrefix(c.Args[3], "ControlPath="), "/%C")
 	want := []string{
 		"-o", "ControlMaster=auto", "-o", "ControlPath=" + dir + "/%C", "-o", "ControlPersist=120s",
-		"-o", "ConnectTimeout=10", "--", "root@relay-1",
+		"-o", "ConnectTimeout=10",
+		// A dead connection must not hang a rollout or be reused forever.
+		"-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=2",
+		"--", "root@relay-1",
 	}
-	if !slices.Equal(c.Args[:10], want) || c.Args[10] != "sh -c true" {
+	if !slices.Equal(c.Args[:14], want) || c.Args[14] != "sh -c true" {
 		t.Errorf("argv = %q\nwant %q", c.Args, want)
 	}
 	info, err := os.Stat(dir)
@@ -41,7 +46,7 @@ func TestControlMasterArgs(t *testing.T) {
 	}
 	// Every call shares the directory; IPv6 destinations lose their brackets.
 	c2 := f.ssh("[2001:db8::1]", "true", false)
-	if c2.Args[3] != c.Args[3] || c2.Args[9] != "2001:db8::1" {
+	if c2.Args[3] != c.Args[3] || c2.Args[13] != "2001:db8::1" {
 		t.Errorf("second call = %q", c2.Args)
 	}
 	for _, a := range append(c.Args, c2.Args...) {
@@ -70,7 +75,7 @@ func TestControlMasterArgs(t *testing.T) {
 
 	// Without multiplexing (tests, or no temp dir): plain ssh.
 	plain := (&Fleet{Host: fake}).ssh("relay", "true", false)
-	if !slices.Equal(plain.Args[:3], []string{"-o", "ConnectTimeout=10", "--"}) {
+	if n := len(sshOptions); !slices.Equal(plain.Args[:n], sshOptions) || plain.Args[n] != "--" {
 		t.Errorf("plain argv = %q", plain.Args)
 	}
 }
@@ -83,12 +88,37 @@ func TestApplyUsesTheSharedConnection(t *testing.T) {
 	}
 	for _, c := range f.fake.Commands {
 		joined := strings.Join(c.Args, " ")
-		if !strings.Contains(joined, "-o ControlMaster=auto") || !strings.Contains(joined, "-o ControlPersist=120s -o ConnectTimeout=10 --") {
+		if !strings.Contains(joined, "-o ControlMaster=auto") || !strings.Contains(joined, "-o ControlPersist=120s "+strings.Join(sshOptions, " ")+" --") {
 			t.Errorf("%s does not share the connection: %s", c.Name, joined)
 		}
 	}
 	if err := f.fleet.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// ssh binds ControlPath plus "." and 16 random characters first, so a
+// directory that fits only the final name makes every host unreachable.
+func TestControlSocketPathFits(t *testing.T) {
+	base, err := os.MkdirTemp("/tmp", "t")
+	if err != nil {
+		t.Skip(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(base) })
+	for n := 20; n <= 60; n++ {
+		tmp := filepath.Join(base, strings.Repeat("d", n-len(base)-1))
+		if err := os.Mkdir(tmp, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("TMPDIR", tmp)
+		f := &Fleet{Host: host.NewFake(), Multiplex: true}
+		socket := f.control("relay-1") + "/" + strings.Repeat("0", 40) + "." + strings.Repeat("x", 16)
+		if err := f.Close(); err != nil {
+			t.Error(err)
+		}
+		if len(socket) >= 104 {
+			t.Errorf("TMPDIR of %d characters: the socket path has %d, the limit is 103", n, len(socket))
+		}
 	}
 }
 
@@ -249,6 +279,151 @@ func TestInventoryApplyStopsWithoutKeepGoing(t *testing.T) {
 	}
 }
 
+// family is the family table of the config last uploaded to dest.
+func (s *sim) family(t *testing.T, dest string) config.Family {
+	t.Helper()
+	setup, err := config.Parse(s.uploads[dest]["relay.toml"])
+	if err != nil {
+		t.Fatalf("%s: %v", dest, err)
+	}
+	return setup.Family
+}
+
+func familyFleet(t *testing.T, names ...string) fleet.Inventory {
+	t.Helper()
+	inv := fleet.Inventory{Parallel: 1, Entries: []fleet.Entry{
+		fleetEntry(t, "relay-1", "default", "Fleet1"),
+		fleetEntry(t, "relay-2", "default", "Fleet2"),
+		fleetEntry(t, "relay-3", "default", "Fleet3"),
+	}}
+	inv, err := inv.Only(names)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return inv
+}
+
+// Applying part of a fleet must never start a second family: the key comes
+// from the inventory's family host, also when --only leaves that out.
+func TestOnlyJoinsTheFleetsFamily(t *testing.T) {
+	f := newFixture(t)
+	f.sim.install("relay-1", testKeyPath)
+	inv := familyFleet(t, "relay-3")
+	if _, err := f.fleet.Apply(context.Background(), Options{Inventory: &inv}); err != nil {
+		t.Fatalf("%v\n%s", err, f.out)
+	}
+	if got := f.sim.family(t, "relay-3"); got.Mode != "import" || got.FamilyID != testID {
+		t.Errorf("relay-3 got family %+v, want an import of %s", got, testID)
+	}
+	if !bytes.Equal(f.sim.uploads["relay-3"]["fleet.secret_family_key"], testKey) {
+		t.Error("relay-3 did not get the family key")
+	}
+	if got, want := strings.Join(f.sim.calls, "|"), "relay-1 lookup|relay-1 fetch|relay-3 probe|relay-3 scp|relay-3 apply"; got != want {
+		t.Errorf("calls:\n%s\nwant:\n%s", got, want)
+	}
+	if out := f.out.String(); !strings.Contains(out, "the family key comes from relay-1") || strings.Contains(out, "TRS-") || strings.Contains(out, base64.StdEncoding.EncodeToString(testKey)[:20]) {
+		t.Errorf("output:\n%s", out)
+	}
+
+	// A dry run looks the key up too, but never reads it.
+	f.sim.calls = nil
+	if _, err := f.fleet.Apply(context.Background(), Options{Inventory: &inv, DryRun: true}); err != nil {
+		t.Fatalf("dry run: %v\n%s", err, f.out)
+	}
+	if got, want := strings.Join(f.sim.calls, "|"), "relay-1 lookup|relay-3 probe|relay-3 scp|relay-3 apply"; got != want {
+		t.Errorf("dry run calls:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestOnlyRefusesWithoutTheFamilyKey(t *testing.T) {
+	tests := []struct {
+		name  string
+		setup func(*fixture)
+		want  string
+	}{
+		{"no key yet", func(*fixture) {}, "relay-1, which --only leaves out and which has no family key yet; apply it first"},
+		{"no sudo", func(f *fixture) { f.sim.user["relay-1"], f.sim.noSudo["relay-1"] = true, true }, "could not be looked up: the remote user is not root and sudo asks for a password"},
+		{"unreachable", func(f *fixture) {
+			f.fake.Handler = func(host.Command) (host.Result, error) {
+				return host.Result{ExitCode: 255, Output: "ssh: connect to host relay-1 port 22: No route to host\n"}, &host.ExitError{ExitCode: 255}
+			}
+		}, "could not be looked up: ssh failed: ssh could not connect"},
+	}
+	for _, tt := range tests {
+		for _, dryRun := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, dry run %v", tt.name, dryRun), func(t *testing.T) {
+				f := newFixture(t)
+				tt.setup(f)
+				inv := familyFleet(t, "relay-2", "relay-3")
+				_, err := f.fleet.Apply(context.Background(), Options{Inventory: &inv, KeepGoing: true, DryRun: dryRun})
+				if err == nil || !strings.Contains(err.Error(), tt.want) {
+					t.Errorf("err = %v, want %q", err, tt.want)
+				}
+				if len(f.fake.Commands) != 1 || len(f.sim.uploads) != 0 {
+					t.Errorf("went on after the lookup: %q", f.fake.CommandLines())
+				}
+			})
+		}
+	}
+}
+
+// "generate" refuses an existing key, so a second run (a changed setting, a
+// new relay, a retry) has to import it, on the family host as well.
+func TestApplyAgainKeepsTheFamily(t *testing.T) {
+	f := newFixture(t)
+	f.sim.failApply["relay-3"] = true
+	inv := familyFleet(t)
+	if results, _ := f.fleet.Apply(context.Background(), Options{Inventory: &inv}); outcomes(results) != "relay-1=ok relay-2=ok relay-3=failed" {
+		t.Fatalf("first run: %s\n%s", outcomes(results), f.out)
+	}
+	delete(f.sim.failApply, "relay-3")
+
+	own := config.Family{Mode: "import", KeyName: "fleet", ImportKey: testKeyPath}
+	same := func(a, b config.Family) bool {
+		return a.Mode == b.Mode && a.ImportKey == b.ImportKey && a.FamilyID == b.FamilyID
+	}
+	// The dry run first: relay-1 and relay-2 have the key, relay-3 does not.
+	f.sim.calls = nil
+	if _, err := f.fleet.Apply(context.Background(), Options{Inventory: &inv, DryRun: true}); err != nil {
+		t.Fatalf("dry run: %v\n%s", err, f.out)
+	}
+	if strings.Contains(strings.Join(f.sim.calls, "|"), "fetch") {
+		t.Errorf("a dry run fetched the family key: %q", f.sim.calls)
+	}
+	if !same(f.sim.family(t, "relay-1"), own) || !same(f.sim.family(t, "relay-2"), own) || f.sim.family(t, "relay-3").Mode != "generate" {
+		t.Errorf("dry run families: %+v, %+v, %+v", f.sim.family(t, "relay-1"), f.sim.family(t, "relay-2"), f.sim.family(t, "relay-3"))
+	}
+	for _, want := range []string{
+		"[relay-1] the family key fleet.secret_family_key is already installed; keeping it",
+		"[relay-1] dry run: would fetch the installed family key",
+		"[relay-2] the family key fleet.secret_family_key is already installed; the real run checks that it is the one from relay-1",
+	} {
+		if !strings.Contains(f.out.String(), want) {
+			t.Errorf("dry run output lacks %q:\n%s", want, f.out)
+		}
+	}
+
+	results, err := f.fleet.Apply(context.Background(), Options{Inventory: &inv})
+	if err != nil {
+		t.Fatalf("second run: %v, %s\n%s", err, outcomes(results), f.out)
+	}
+	// The family host keeps its key where it is; nothing secret is uploaded.
+	if !same(f.sim.family(t, "relay-1"), own) || len(f.sim.uploads["relay-1"]) != 2 {
+		t.Errorf("relay-1: family %+v, files %q", f.sim.family(t, "relay-1"), keys(f.sim.uploads["relay-1"]))
+	}
+	for _, h := range []string{"relay-2", "relay-3"} {
+		if got := f.sim.family(t, h); got.Mode != "import" || got.FamilyID != testID || got.ImportKey != tmpFor(h)+"/fleet.secret_family_key" {
+			t.Errorf("%s: family %+v", h, got)
+		}
+	}
+
+	// The same for the family host alone.
+	inv = familyFleet(t, "relay-1")
+	if _, err := f.fleet.Apply(context.Background(), Options{Inventory: &inv}); err != nil {
+		t.Errorf("the family host alone: %v\n%s", err, f.out)
+	}
+}
+
 // probeJSON is a fleet-probe answer for one relay.
 func probeJSON(t *testing.T, active bool) string {
 	t.Helper()
@@ -303,6 +478,61 @@ func TestProbeClassifies(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestTimeoutIsUnreachable kills a real process, as a host that accepts the
+// connection and never answers does.
+func TestTimeoutIsUnreachable(t *testing.T) {
+	needSh(t)
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "ssh"), []byte("#!/bin/sh\nexec sleep 30\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	hp := (&Fleet{Host: host.NewLocal(), Out: &strings.Builder{}}).Probe(ctx, "relay-1")
+	if hp.State != fleet.HostUnreachable || hp.Detail != "timed out" {
+		t.Errorf("state %s, detail %q; want unreachable, timed out", hp.State, hp.Detail)
+	}
+}
+
+// Ctrl-C is no failure of the relays that were not reached.
+func TestInterruptedRunsSayWhy(t *testing.T) {
+	interrupted := func(cancel func(), next func(host.Command) (host.Result, error), at string) func(host.Command) (host.Result, error) {
+		return func(c host.Command) (host.Result, error) {
+			if strings.Contains(c.String(), at) {
+				cancel()
+				return host.Result{}, fmt.Errorf("ssh: %w", context.Canceled) // as host.Local reports it
+			}
+			return next(c)
+		}
+	}
+	check := func(name string, results []HostResult, err error) {
+		t.Helper()
+		if err == nil || outcomes(results) != "relay-1=failed relay-2=skipped relay-3=skipped" {
+			t.Fatalf("%s: err %v, outcomes %s", name, err, outcomes(results))
+		}
+		if msg := results[0].Err.Error(); !strings.Contains(msg, "context canceled") || strings.Contains(msg, "exit status") {
+			t.Errorf("%s: relay-1: %v", name, results[0].Err)
+		}
+		if !errors.Is(results[2].Err, context.Canceled) {
+			t.Errorf("%s: relay-3 skipped because %q", name, results[2].Err)
+		}
+	}
+
+	f := newFixture(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	f.fake.Handler = interrupted(cancel, f.sim.handle, "apply --config")
+	results, err := f.fleet.Apply(ctx, Options{ConfigPath: f.config(t, baseConfig), Hosts: []string{"relay-1", "relay-2", "relay-3"}})
+	check("apply", results, err)
+
+	_, fl, _, entries := newRollout(t)
+	ctx, cancel = context.WithCancel(context.Background())
+	fake := fl.Host.(*host.Fake)
+	fake.Handler = interrupted(cancel, fake.Handler, "tor restart")
+	results, err = fl.Rollout(ctx, RolloutOptions{Action: Restart, Entries: entries})
+	check("rollout", results, err)
 }
 
 func TestProbeAllIsBoundedAndOrdered(t *testing.T) {
@@ -518,7 +748,7 @@ func TestFamilyKeyComesFromTheInstanceKeyDirectory(t *testing.T) {
 	if _, err := f.fleet.Apply(context.Background(), Options{Inventory: &inv}); err != nil {
 		t.Fatalf("%v\n%s", err, f.out)
 	}
-	if !f.fake.Ran("/var/lib/tor-instances/second/keys/fleet.secret_family_key", "/var/lib/tor-instances/second/keys/fleet.public_family_id") {
+	if !f.fake.Ran("TRS-KEY-BEGIN", "/var/lib/tor-instances/second/keys/fleet.secret_family_key") {
 		t.Errorf("the key was not fetched from the instance directory:\n%s", strings.Join(f.fake.CommandLines(), "\n"))
 	}
 	for in, want := range map[string]string{"": "/var/lib/tor/keys", "default": "/var/lib/tor/keys", "second": "/var/lib/tor-instances/second/keys"} {

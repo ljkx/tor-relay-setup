@@ -233,6 +233,9 @@ func (in *Install) closePublicPorts(ctx context.Context, h host.Host, r plan.Rep
 					return err
 				}
 			}
+			if system.NFTRulePersistent(h, p) {
+				r.Note(plan.Warn, "A reboot brings this nftables rule back; remove it from "+system.NFTablesConf+": "+system.NFTRule(p))
+			}
 		}
 	case system.KindFirewalld:
 		r.Note(plan.Warn, "firewalld rules do not say who added them: "+manual+" (firewall-cmd --permanent --remove-port=80/tcp --remove-port=443/tcp && firewall-cmd --reload)")

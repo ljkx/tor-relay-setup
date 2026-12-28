@@ -50,7 +50,7 @@ Supported management servers: Debian 12 (bookworm) and 13 (trixie), Ubuntu 22.04
    sudo tor-relay-setup monitor install --domain grafana.example.org --email ops@example.org
    ```
 
-   The review lists every change, and `--dry-run` shows every command and file. `--yes` skips the question. Running it again is safe: it changes only what differs, keeps the password, token and your `serve.toml` users, and restarts only services whose configuration changed. At the end it prints the Grafana URL, the administrator login, where the password is, and the password itself (only when it was just generated).
+   The review lists every change, and `--dry-run` shows every command and file. `--yes` skips the question. Running it again is safe: it changes only what differs, keeps the password, token and your `serve.toml` users, and restarts only services whose configuration changed. Options you do not repeat keep the values of the previous run, which are recorded in `/var/lib/tor-relay-setup/monitor.json`; a flag you give wins. At the end it prints the Grafana URL, the administrator login, where the password is, and the password itself (only when it was just generated).
 3. On **every relay**, authorize the monitoring key that `monitor install` printed. Use the management server's public address for `--from`:
 
    ```bash
@@ -68,7 +68,9 @@ Supported management servers: Debian 12 (bookworm) and 13 (trixie), Ubuntu 22.04
 
 5. Open `https://grafana.example.org/` and sign in as `tor-admin`. The *Tor fleet — overview* dashboard is the home page. Add logins for the fleet web UI with `sudo tor-relay-setup fleet serve passwd NAME`.
 
-`sudo tor-relay-setup monitor status` shows the four services, whether Prometheus scrapes fleet serve, the fleet totals, and the key and command for new relays. It exits 1 when something is wrong. `sudo tor-relay-setup monitor uninstall` stops and disables the stack and keeps all data. `--purge` also removes the packages it installed, Grafana's database, the metrics history, the monitoring user and key, `serve.toml`, the password file and the apt sources it added. Firewall rules stay either way.
+`sudo tor-relay-setup monitor status` shows the four services, whether Prometheus scrapes fleet serve, the fleet totals, and the key and command for new relays. It exits 1 when something is wrong. `sudo tor-relay-setup monitor uninstall` stops and disables the stack and keeps all data. `--purge` also removes the packages it installed with their data (Grafana's database and the password file, the metrics history), the apt sources it added, the monitoring user and key, and `serve.toml`. A Prometheus or Grafana that was on the server before stays, data included. What `monitor install` added is recorded before it is added, so this also works after a run that failed; where the record is missing, `--purge` keeps the data and its review says so. On a server where `monitor install` never ran, `monitor uninstall` refuses. Firewall rules stay either way.
+
+The defaults below are for the first run.
 
 | Flag | Meaning |
 | --- | --- |
@@ -118,7 +120,7 @@ What differs from public mode:
 
 **Security reasoning.** Nothing new is reachable from the internet: the only way in is SSH, which the relay already exposes and which you already protect (keys only, ideally). The tunnel encrypts and authenticates the connection, so plain HTTP between your browser and its end of the tunnel is fine, and Grafana's login form is a second barrier behind SSH. The price is that Grafana and Prometheus share the relay's memory and CPU (about 300 to 500 MiB together), and that whoever can log in to the relay over SSH can reach Grafana's login page.
 
-**Switching modes.** The mode is stored in `/var/lib/tor-relay-setup/monitor.json`, so running `monitor install` again without `--local` or `--domain` keeps local mode. `--domain NAME` switches to public mode (Caddy, TCP 80/443, HTTPS). `--local` on a public install switches to local mode. It stops and disables Caddy, moves the Caddyfile it wrote to a `.bak.*` copy, and removes the ufw or nftables rules for TCP 80 and 443 that carry its comments, unless another service still listens on the port. A Caddyfile it did not write is left alone, and so are firewalld rules, which do not record who added them; the run names what you should close yourself. `monitor status` shows the tunnel command and checks fleet serve, Prometheus and Grafana (no Caddy). `monitor uninstall` works the same in both modes, and in local mode it does not touch Caddy.
+**Switching modes.** The mode is stored in `/var/lib/tor-relay-setup/monitor.json`, so running `monitor install` again without `--local` or `--domain` keeps it. `--domain NAME` switches to public mode (Caddy, TCP 80/443, HTTPS). `--local` on a public install switches to local mode. It stops and disables Caddy, moves the Caddyfile it wrote to a `.bak.*` copy, and removes the ufw or nftables rules for TCP 80 and 443 that carry its comments, unless another service still listens on the port. A Caddyfile it did not write is left alone, and so are firewalld rules, which do not record who added them; the run names what you should close yourself. `monitor status` shows the tunnel command and checks fleet serve, Prometheus and Grafana (no Caddy). `monitor uninstall` works the same in both modes, and in local mode it does not touch Caddy.
 
 ### What monitor install sets up
 
@@ -128,7 +130,7 @@ What differs from public mode:
 | Grafana OSS | `https://apt.grafana.com stable main`, deb822 source `/etc/apt/sources.list.d/grafana.sources` with `Signed-By: /usr/share/keyrings/grafana-archive-keyring.gpg` | `/etc/grafana/grafana.ini` (below), data source `tor-prometheus`, folder *Tor relays*, both dashboards (read-only, from `/etc/grafana/dashboards/tor-relay-setup`) |
 | Caddy | the distribution; on Ubuntu 22.04, which has no caddy package, Caddy's repository (`https://dl.cloudsmith.io/public/caddy/stable/deb/debian any-version main`, `Signed-By: /usr/share/keyrings/caddy-stable-archive-keyring.gpg`) | `/etc/caddy/Caddyfile`: automatic HTTPS, HSTS, `X-Content-Type-Options`, `X-Frame-Options: DENY`, `Referrer-Policy`, `Permissions-Policy`, no `Server` header, HTTP/1.1 and HTTP/2 only (no UDP), `/fleet/metrics*` answered with 404. `caddy validate` checks it first. |
 | fleet serve | this tool | `/etc/tor-relay-setup/serve.toml` (0600 tor-relay-monitor) and `tor-relay-setup-fleet.service`, running as `tor-relay-monitor` |
-| Firewall | ufw (installed when no firewall manager exists), firewalld or nftables, as for relays | allow the existing SSH ports, TCP 80 and TCP 443; nothing else |
+| Firewall | ufw (installed when no firewall manager exists), firewalld or nftables, as for relays | allow the existing SSH ports, TCP 80 and TCP 443; nothing else. With nftables the rules go into the running ruleset only; the run prints the lines to add to `/etc/nftables.conf`, or a reboot drops them |
 
 The apt signing keys are pinned by fingerprint and verified in Go before they are installed, the same way as the Tor Project key. The download must contain exactly one key with that fingerprint, and only that key is written to the keyring:
 
@@ -147,14 +149,14 @@ The apt signing keys are pinned by fingerprint and verified in Go before they ar
 
 `tor-relay-setup-fleet.service` runs `tor-relay-setup fleet serve --config /etc/tor-relay-setup/serve.toml` as the system user `tor-relay-monitor`, whose home `/var/lib/tor-relay-monitor` holds the SSH key `.ssh/id_ed25519`, `.ssh/config` and `.ssh/known_hosts`. The SSH config logs in as `tor-relay-probe` with only that key, in batch mode, with strict host key checking and every forwarding disabled. Each line of the unit is commented. The service has no capabilities and cannot gain any (`NoNewPrivileges`, empty `CapabilityBoundingSet`). It sees the file system read-only except its cache directory (`ProtectSystem=strict`, `CacheDirectory=`). It gets private `/tmp` and devices, cannot see `/home` or other processes, cannot change kernel settings, clock or host name, and may use only unix, IPv4 and IPv6 sockets and the `@system-service` system calls. It keeps network access, because relays can be anywhere. `systemd-analyze security` rates it 1.5 ("OK").
 
-monitor install keeps these `serve.toml` keys in sync: `listen = "127.0.0.1:9850"`, `base_path`, `inventory`, `metrics_auth = true`, `metrics_token_sha256` and `trusted_proxies = ["127.0.0.1", "::1"]`. Your `[[users]]`, `privacy`, `probe_interval` (30 s at first) and everything else are left as you set them.
+monitor install keeps these `serve.toml` keys in sync: `listen = "127.0.0.1:9850"`, `base_path`, `inventory`, `metrics_auth = true`, `metrics_token_sha256` and `trusted_proxies = ["127.0.0.1", "::1"]`. Your `[[users]]`, `privacy`, `probe_interval` (30 s at first) and everything else are left as you set them. monitor install stops before it changes anything when `serve.toml` would not be valid with these keys (write each on one line), or when it sets `tls_cert` or `acme_domains`: Prometheus and Caddy speak plain HTTP to fleet serve on loopback.
 
 ### Relay side: the forced-command key
 
 The SSH key is the security boundary between the monitoring server and the relays. `tor-relay-setup fleet authorize` sets it up so that whoever holds the key can run exactly one read-only command, and nothing else:
 
 - A dedicated system user, `tor-relay-probe`. It has no password (`*`, so password logins are impossible; unlike `!`, `*` does not lock the account, which sshd would refuse even for keys when `UsePAM no`). Its shell is `/bin/sh`, because sshd runs forced commands through the user's shell. Its home `/var/lib/tor-relay-probe`, `~/.ssh` and `authorized_keys` belong to **root**, so the user cannot change them.
-- `authorized_keys`: `restrict,command="sudo -n /usr/local/bin/tor-relay-setup fleet-probe",from="MONITOR_IP" ssh-ed25519 …`. `restrict` turns off port, agent and X11 forwarding, PTYs and `~/.ssh/rc`. `command=` replaces whatever the client asks to run, so `ssh relay 'rm -rf /'` still runs only the probe. `from=` (repeatable `--from`, IP addresses or CIDR ranges, never host names) limits where the key works. Only `ssh-ed25519` keys are accepted, and comments are sanitized.
+- `authorized_keys`: `restrict,command="sudo -n /usr/local/bin/tor-relay-setup fleet-probe",from="MONITOR_IP" ssh-ed25519 …`. `restrict` turns off port, agent and X11 forwarding, PTYs and `~/.ssh/rc`. `command=` replaces whatever the client asks to run, so `ssh relay 'rm -rf /'` still runs only the probe. `from=` (repeatable `--from`, IP addresses or CIDR ranges such as `203.0.113.0/24`, never host names) limits where the key works. A range with host bits set (`203.0.113.5/24`) is refused, because sshd would then refuse the key. Only `ssh-ed25519` keys are accepted, and comments are sanitized.
 - `/etc/sudoers.d/tor-relay-setup-probe` (0440, checked with `visudo -c` before it is installed): `tor-relay-probe ALL=(root) NOPASSWD: /usr/local/bin/tor-relay-setup fleet-probe`. A sudoers command with arguments matches only exactly those arguments, so no other subcommand or flag is allowed. `env_reset` drops the caller's environment. The rule uses only settings that both sudo and sudo-rs (the default on Ubuntu 26.04) accept.
 - Before writing anything, authorize checks that the tor-relay-setup binary and every directory above it belong to root and are writable only by root. Otherwise anyone who could replace the binary could run anything as root through this rule. It also warns when sshd's `AllowUsers`/`AllowGroups`, `PubkeyAuthentication` or `AuthorizedKeysFile` would keep the key out.
 - `fleet-probe` only reads: torrc, systemd state, the journal, key and family-key presence, tor's state file and the local MetricsPort. It prints one JSON document. Bridge lines and private keys are never part of it.
@@ -164,9 +166,9 @@ If the management server is compromised, the attacker can learn what the probe r
 ### Security notes
 
 - **Exposed:** TCP 443 and 80 (80 only redirects to HTTPS and answers ACME challenges), plus your SSH port. Grafana, Prometheus and fleet serve listen on 127.0.0.1 only. The firewall allows nothing else, and Prometheus listens on loopback from its very first start.
-- **Authentication:** Grafana needs its login form; there is no anonymous access, sign-up or basic auth. The fleet web UI has its own users (argon2id hashes in `serve.toml`, set with `fleet serve passwd`). `/metrics` needs the bearer token, and Caddy does not even forward `/fleet/metrics`.
+- **Authentication:** Grafana needs its login form; there is no anonymous access, sign-up or basic auth. The fleet web UI has its own users (argon2id hashes in `serve.toml`, set with `fleet serve passwd`). `/metrics` needs the bearer token, and Caddy does not even forward `/fleet/metrics`. If you run fleet serve yourself with `metrics_auth = false`, requests that a reverse proxy passed on (`X-Forwarded-For` or `Forwarded`) still need the token.
 - **Admin password:** keep a copy of `/etc/tor-relay-setup/grafana-admin` in your password manager. To replace it, delete the file and run `monitor install` again: it generates, sets and prints a new one. A password you change in Grafana's UI stays until you do that.
-- **Metrics token rotation:** `sudo tor-relay-setup monitor install --domain NAME --rotate-token` writes a new token to Prometheus's credentials file and its SHA-256 to `serve.toml`, and restarts both. (`tor-relay-setup fleet serve token` changes only `serve.toml`; Prometheus would then need the new token in `/etc/prometheus/tor-relay-fleet.token` by hand.)
+- **Metrics token rotation:** `sudo tor-relay-setup monitor install --rotate-token` writes a new token to Prometheus's credentials file and its SHA-256 to `serve.toml`, and restarts both. (`tor-relay-setup fleet serve token` changes only `serve.toml`; Prometheus would then need the new token in `/etc/prometheus/tor-relay-fleet.token` by hand.)
 - **Privacy:** Tor's manual warns that the MetricsPort's statistics must not be exposed publicly, and fine-grained per-relay traffic and connection counts are exactly that kind of data. Keep the dashboards private: public dashboards and snapshots are disabled on purpose, so don't share panel links outside your team. Tor Metrics publishes relay bandwidth only aggregated and delayed, and the dashboards should not publish more than that. With `privacy = true` in `serve.toml`, fleet serve leaves per-relay traffic and OR connection series out of `/metrics` (fleet totals stay), and the per-relay traffic panels show "No data yet, or hidden by privacy mode". The geomap's base map tiles are loaded by your browser from CARTO (`*.cartocdn.com`, allowed by Grafana's content security policy). Remove that panel if your browser should make no third-party requests.
 - **Updates:** Grafana and Caddy (jammy) come from their apt repositories, and Prometheus and Caddy from the distribution, so `unattended-upgrades` or `apt upgrade` updates them. The dashboards and rules are updated by running a newer `monitor install`.
 
@@ -263,9 +265,9 @@ scrape_configs:
 
 Health gauges, all prefixed `tor_relay_setup_`:
 
-- `up` and `info{version,nickname,fingerprint}`: always 1.
+- `up` and `info{version,nickname,fingerprint}`: always 1. A bridge is named by its hashed fingerprint.
 - `relay_configured`, `tor_installed`, `tor_supported` and `service_active`: 0 or 1.
-- `listener{family}` and `reachable{family}`: 0 or 1 per address family. `reachability_failed` is 1 when tor's self-test failed.
+- `listener{family}` and `reachable{family}`: 0 or 1 per address family. `reachability_failed` is 1 when tor's latest self-test failed for either family; tor then publishes no descriptor.
 - `family_ids`, `family_keys_missing` and `legacy_myfamily_fingerprints`: counts.
 - `warnings`: the number of problems `status` lists.
 - From Tor Metrics, once it knows the relay: `directory_published`, `directory_running`, `consensus_weight` and `advertised_bandwidth_bytes`.
@@ -281,8 +283,6 @@ Overload and accounting series (each also carries `tor_instance`):
 | `tor_relay_setup_overload_tcp_exhaustion_total` | counter | connections that failed because no local TCP port was free |
 | `tor_relay_setup_overload_rate_limit_reached_total{side}` | counter | times the global BandwidthRate bucket ran empty (read, write) |
 | `tor_relay_setup_overload_sockets_open`, `…_sockets_limit` | gauge | open sockets and tor's socket limit |
-| `tor_relay_setup_overload_signal{signal,line}` | gauge | 1 when the signal fired since the previous run; `line` is the descriptor line it feeds |
-| `tor_relay_setup_overload_general` | gauge | 1 when tor would publish `overload-general` for that window |
 | `tor_relay_setup_directory_overloaded` | gauge | 1 while Relay Search shows the relay as overloaded (72 h after the last event) |
 | `tor_relay_setup_directory_overload_general_timestamp_seconds` | gauge | hour of the last `overload-general` event, from Tor Metrics |
 | `tor_relay_setup_accounting_max_bytes{rule}`, `…_used_bytes{rule}` | gauge | AccountingMax and the bytes counted against it this period |
@@ -392,9 +392,9 @@ sudo tor-relay-setup alert uninstall              # stop and remove the timer
 
 | Alert | Severity | When |
 | --- | --- | --- |
-| `service-inactive` | critical | the tor unit is not active |
+| `service-inactive` | critical | the tor unit is not active; a unit that is just starting or stopping (a restart) counts only when the next run finds it so again |
 | `orport-not-listening` | critical | tor runs but nothing listens on the ORPort |
-| `orport-unreachable` | critical | tor's self-test could not confirm the ORPort is reachable from outside |
+| `orport-unreachable` | critical | tor's latest self-test could not confirm the ORPort is reachable from outside, over IPv4 or IPv6 |
 | `tor-missing`, `tor-unsupported` | critical | tor does not run, or is older than the network accepts |
 | `family-key-missing` | warning | a FamilyId in torrc has no secret family key installed |
 | `directory-not-running` | critical | Tor Metrics does not see the relay running |
@@ -403,20 +403,20 @@ sudo tor-relay-setup alert uninstall              # stop and remove the timer
 | `directory-overloaded` | warning | Relay Search shows the relay as overloaded (72 h after tor's last `overload-general`) |
 | `overload-<signal>` | warning or info | tor's load counters show overload since the last run (needs a MetricsPort; see below) |
 | `accounting-high` | warning | at least `accounting_threshold` % (default 90) of AccountingMax is used |
-| `accounting-runs-out` | warning | AccountingMax runs out before the period ends at the pace so far |
+| `accounting-runs-out` | warning | AccountingMax runs out before the period ends at the pace so far (by more than 2%, and not in the first tenth of the period) |
 | `accounting-exhausted` | critical | AccountingMax is used up and tor hibernates |
 | `metricsport-down` | info | tor runs but its MetricsPort does not answer |
 | `tor-update` | info | apt has a newer tor package (`check_updates = true`) |
 
-Alerts below `min_severity` (default `warning`) are tracked but not sent. When Tor Metrics or the MetricsPort cannot be reached, alerts that depend on them stay as they were. A network hiccup never sends a "resolved" message.
+Alerts below `min_severity` (default `warning`) are tracked but not sent. When Tor Metrics or the MetricsPort cannot be reached, alerts that depend on them stay as they were. A network hiccup never sends a "resolved" message. Neither does a problem that a worse one replaces, such as `accounting-high` turning into `accounting-exhausted`: it resolves when the worse one is over too.
 
-The state lives in `/var/lib/tor-relay-setup/alert-state.json` (mode 0600). It holds the open problems, the last MetricsPort sample (the baseline for the overload deltas), the flags the relay held, and recent overload events. Deleting it only costs one run without a baseline.
+The state lives in `/var/lib/tor-relay-setup/alert-state.json` (mode 0600). It holds the open problems, the last MetricsPort sample (the baseline for the overload deltas), the flags the relay held, and recent overload events. Deleting it only costs one run without a baseline. When the disk is full or read-only, the run fails and the state is kept in `/run/tor-relay-setup/` until the file can be written again.
 
 ### Notifiers
 
-Configure any number of each in `/etc/tor-relay-setup/alerts.toml` (see [alerts.toml](alerts.toml)). Every notifier gets every message. Unknown keys are rejected. The file may hold tokens, so keep it mode 0600; the command warns otherwise. Errors and logs show a notifier's kind and host name, never a URL path, token or command argument.
+Configure any number of each in `/etc/tor-relay-setup/alerts.toml` (see [alerts.toml](alerts.toml)). Each message goes to every notifier once. When all of them fail, the next run sends it again; when only some fail, those hear of a problem again with its next reminder (`remind_every`), and `journalctl -u tor-relay-setup-alert` shows the failure. A bridge is named by its hashed fingerprint in every message. Unknown keys are rejected. The file may hold tokens, so keep it mode 0600; the command warns otherwise. Errors and logs show a notifier's kind and host name, never a URL path, token or command argument.
 
-- **ntfy** (`[[ntfy]] url, token, tags`): POSTs the text to the topic. `Title` is the summary, `Priority` is 5 for critical, 4 for warning and 3 otherwise, and `Tags` carries an emoji tag plus `tor` and your tags. `token` is sent as `Authorization: Bearer`.
+- **ntfy** (`[[ntfy]] url, token, tags`): POSTs the text to the topic. Texts over 4096 bytes are shortened. `Title` is the summary, `Priority` is 5 for critical, 4 for warning and 3 otherwise, and `Tags` carries an emoji tag plus `tor` and your tags. `token` is sent as `Authorization: Bearer`.
 - **webhook** (`[[webhook]] url, format, headers`): POSTs JSON with a 10 s timeout. The default `format = "json"` sends:
 
   ```json
@@ -430,7 +430,7 @@ Configure any number of each in `/etc/tor-relay-setup/alerts.toml` (see [alerts.
   }
   ```
 
-  `status` is `firing`, `reminder`, `resolved` or `test`. `format = "slack"` sends `{"text": "…"}`, which Slack, Mattermost, Rocket.Chat, Discord (its `/slack` webhook URL) and Matrix hookshot accept.
+  `status` is `firing`, `reminder`, `resolved` or `test`. `format = "slack"` sends `{"text": "…"}`, which Slack, Mattermost, Rocket.Chat, Discord (its `/slack` webhook URL) and Matrix hookshot accept. That text is cut at 2000 bytes, Discord's limit. A redirect that would drop the message (301, 302 or 303) is an error: configure the final URL.
 - **email** (`[[email]] to, from, sendmail`): pipes a plain-text mail to `sendmail -t -i` of the local mail transfer agent (postfix, exim, msmtp-mta, …).
 - **command** (`[[command]] argv, timeout`): runs a program (absolute path) with the same JSON as the webhook on standard input. The default timeout is 30 s.
 
@@ -440,7 +440,7 @@ Relay Search marks a relay as overloaded from the `overload-general` line in its
 
 | Signal | Descriptor line (kept) | Tor publishes it when | tor-relay-setup alerts when | Tor's remedy |
 | --- | --- | --- | --- | --- |
-| `onionskins_dropped` | overload-general (72 h) | at least 1% of ntor/ntor_v3 handshakes were dropped over a 6 h period with at least 1000 requests | any ntor drop since the last run: warning at tor's threshold, info below it | more CPU: let tor use every core, stop other CPU load, or lower RelayBandwidthRate |
+| `onionskins_dropped` | overload-general (72 h) | at least 1% of ntor/ntor_v3 handshakes were dropped over a 6 h period with at least 1000 requests | any ntor drop since the last run: warning at tor's threshold, counted over up to 6 h, info below it | more CPU: let tor use every core, stop other CPU load, or lower RelayBandwidthRate |
 | `oom` | overload-general (72 h) | the OOM handler ran because queues reached MaxMemInQueues | any bytes freed (warning) | more RAM (2 GB minimum, 4 GB advised); raise MaxMemInQueues only if RAM is free |
 | `tcp_exhaustion` | overload-general (72 h) | a connection failed for lack of local ports | any event (warning) | `sysctl -w net.ipv4.ip_local_port_range="15000 64000"`, persisted in `/etc/sysctl.d/` |
 | `sockets_exhausted` | overload-fd-exhausted (72 h) | opening a socket failed because tor ran out of file descriptors | at least 90% of tor's socket limit is open (warning) | higher `LimitNOFILE` for the tor unit (`systemctl edit tor@default`) |
@@ -454,7 +454,7 @@ With `AccountingMax` in torrc, tor stops relaying ("hibernates") once the budget
 
 ### The systemd units
 
-`alert install` writes `/etc/systemd/system/tor-relay-setup-alert.service` (a root oneshot) and `.timer`. Each hardening line in the service carries a comment explaining it. The job keeps write access to `/var` (its own state, and an MTA's mail spool for sendmail) and full root capabilities, because tor's key directory belongs to debian-tor and a sendmail may switch users. It loses write access to `/usr`, `/boot` and `/etc`, physical devices, kernel and cgroup tunables, new namespaces, and every socket family except unix, IPv4 and IPv6.
+`alert install` writes `/etc/systemd/system/tor-relay-setup-alert.service` (a root oneshot) and `.timer`. Each hardening line in the service carries a comment explaining it. The job keeps write access to `/var` (its own state, and an MTA's mail spool for sendmail) and full root capabilities, because tor's key directory belongs to debian-tor and a sendmail may switch users. It loses write access to `/usr`, `/boot` and `/etc`, physical devices, kernel and cgroup tunables, new namespaces, and every socket family except unix, IPv4, IPv6 and netlink (postfix's sendmail lists the network interfaces). Processes a notifier leaves in the background keep running after the run, because exim and dma deliver that way.
 
 ## Prometheus rules and Grafana
 

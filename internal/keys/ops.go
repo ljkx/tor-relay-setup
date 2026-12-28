@@ -213,8 +213,9 @@ func Renew(ctx context.Context, h host.Host, masterDir, lifetime string) (secret
 
 // InstallSigning checks a signing key and certificate against the relay and
 // installs them in keyDir (mode 0600, owned by owner, previous files backed
-// up). The certificate must be a signing certificate signed by the master
-// key in keyDir's ed25519_master_id_public_key, and not expired. tor picks
+// up). The certificate must be a signing certificate for this signing key,
+// signed by the master key in keyDir's ed25519_master_id_public_key, and not
+// expired: tor refuses to start with a pair that does not match. tor picks
 // the new files up on reload (SIGHUP).
 func InstallSigning(h host.Host, keyDir, owner string, secret, cert []byte, now time.Time) (Cert, error) {
 	c, err := ParseCert(cert)
@@ -236,11 +237,19 @@ func InstallSigning(h host.Host, keyDir, owner string, secret, cert []byte, now 
 		return Cert{}, fmt.Errorf("%s was not signed by this relay's master key (%s); it belongs to another relay", SigningCert, Identity(master))
 	case !c.Expires.After(now):
 		return Cert{}, fmt.Errorf("%s already expired on %s", SigningCert, c.Expires.Format("2006-01-02 15:04 UTC"))
-	case !validSigningSecret(secret):
-		return Cert{}, fmt.Errorf("%s is not an ed25519 signing key file", SigningSecret)
 	}
-	for name, data := range map[string][]byte{SigningSecret: secret, SigningCert: cert} {
-		if _, err := h.WriteFile(path.Join(keyDir, name), data, host.FileOptions{Mode: 0o600, Owner: owner, Backup: true}); err != nil {
+	signing, err := signingPublic(secret)
+	if err != nil {
+		return Cert{}, fmt.Errorf("%s is not an ed25519 signing key file: %w", SigningSecret, err)
+	}
+	if !signing.Equal(c.Key) {
+		return Cert{}, fmt.Errorf("%s and %s come from different renewals: the certificate is for another signing key", SigningSecret, SigningCert)
+	}
+	for _, f := range []struct {
+		name string
+		data []byte
+	}{{SigningSecret, secret}, {SigningCert, cert}} {
+		if _, err := h.WriteFile(path.Join(keyDir, f.name), f.data, host.FileOptions{Mode: 0o600, Owner: owner, Backup: true}); err != nil {
 			return Cert{}, err
 		}
 	}

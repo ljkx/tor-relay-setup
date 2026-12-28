@@ -172,6 +172,28 @@ func (t *task) keys(a *App) []string {
 	return []string{"enter", "back to console"}
 }
 
+// interrupt cancels the running job; it reports false when it is over.
+func (t *task) interrupt() bool {
+	if t.running {
+		t.cancel()
+	}
+	return t.running
+}
+
+// editTorrc applies edits to inst's torrc as it is on disk now and installs
+// the result like writeTorrc.
+func editTorrc(ctx context.Context, h host.Host, inst relay.Instance, restart bool, out func(string), edits ...func(*relay.Document)) error {
+	data, err := h.ReadFile(inst.OrDefault().TorrcPath)
+	if err != nil {
+		return err
+	}
+	doc := relay.ParseDocument(data)
+	for _, edit := range edits {
+		edit(doc)
+	}
+	return writeTorrc(ctx, h, inst, doc.Bytes(), restart, out)
+}
+
 // writeTorrc verifies new torrc content for inst with tor, installs it with
 // a backup, and reloads or restarts that instance.
 func writeTorrc(ctx context.Context, h host.Host, inst relay.Instance, data []byte, restart bool, out func(string)) error {
@@ -260,11 +282,17 @@ func updateTask() taskFunc {
 	}
 }
 
-func backupTask(inst relay.Instance, keyDir string) taskFunc {
+// backupTask archives the relay's identity keys, and its family keys when
+// they are in a directory of their own.
+func backupTask(inst relay.Instance) taskFunc {
 	inst = inst.OrDefault()
 	return func(ctx context.Context, h host.Host, out func(string), progress func(float64, string)) (string, error) {
-		if keyDir == "" {
-			keyDir = inst.KeyDir
+		keyDir, _ := KeyDirectory(h, inst)
+		dirs := []string{keyDir}
+		if fam, err := familyKeyDir(h, inst); err != nil {
+			return "", err
+		} else if rel, err := filepath.Rel(keyDir, fam); err != nil || rel == ".." || strings.HasPrefix(rel, "../") {
+			dirs = append(dirs, fam)
 		}
 		prefix := "/root/tor-relay-keys-"
 		if !inst.IsDefault() {
@@ -272,16 +300,47 @@ func backupTask(inst relay.Instance, keyDir string) taskFunc {
 		}
 		name := prefix + time.Now().UTC().Format("20060102T150405Z") + ".tar.gz"
 		if h.DryRun() {
-			return "Dry run: would archive " + keyDir + " to " + name + " (mode 600).", nil
+			return "Dry run: would archive " + strings.Join(dirs, " and ") + " to " + name + " (mode 600).", nil
 		}
-		if err := archiveDir(keyDir, name, out); err != nil {
+		if err := archiveDirs(dirs, name, out); err != nil {
 			return "", err
 		}
 		return "Wrote " + name + " (mode 600). It contains the relay identity and family keys: copy it somewhere private and off this server.", nil
 	}
 }
 
-func archiveDir(dir, target string, out func(string)) error {
+// archiveDirs writes dirs to the tar.gz file target, each under its base
+// name. On an error no archive is left behind.
+func archiveDirs(dirs []string, target string, out func(string)) error {
+	f, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	gz := gzip.NewWriter(f)
+	tw := tar.NewWriter(gz)
+	used := map[string]bool{}
+	for _, dir := range dirs {
+		prefix := filepath.Base(dir)
+		for used[prefix] {
+			prefix = "family-" + prefix
+		}
+		used[prefix] = true
+		if err = archiveDir(tw, dir, prefix, out); err != nil {
+			break
+		}
+	}
+	for _, c := range []io.Closer{tw, gz, f} {
+		if cerr := c.Close(); err == nil {
+			err = cerr
+		}
+	}
+	if err != nil {
+		_ = os.Remove(target)
+	}
+	return err
+}
+
+func archiveDir(tw *tar.Writer, dir, prefix string, out func(string)) error {
 	// os.Root confines every open to dir, so a symlink swapped in while
 	// walking cannot make the archive include files from elsewhere.
 	root, err := os.OpenRoot(dir)
@@ -289,14 +348,7 @@ func archiveDir(dir, target string, out func(string)) error {
 		return err
 	}
 	defer root.Close()
-	f, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
-		return err
-	}
-	gz := gzip.NewWriter(f)
-	tw := tar.NewWriter(gz)
-	prefix := filepath.Base(dir)
-	walkErr := fs.WalkDir(root.FS(), ".", func(path string, d fs.DirEntry, err error) error {
+	return fs.WalkDir(root.FS(), ".", func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -326,13 +378,4 @@ func archiveDir(dir, target string, out func(string)) error {
 		out("added " + hdr.Name)
 		return nil
 	})
-	for _, c := range []io.Closer{tw, gz, f} {
-		if cerr := c.Close(); walkErr == nil {
-			walkErr = cerr
-		}
-	}
-	if walkErr != nil {
-		_ = os.Remove(target)
-	}
-	return walkErr
 }

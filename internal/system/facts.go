@@ -50,7 +50,8 @@ type Facts struct {
 	IPv4 []string
 
 	// SSHPorts is the sorted, de-duplicated union of `sshd -T` ports, the
-	// server port of $SSH_CONNECTION and Port lines in sshd_config (and
+	// ports an active ssh.socket listens on, the server port of
+	// $SSH_CONNECTION, and Port and ListenAddress lines in sshd_config (and
 	// sshd_config.d/*.conf). It defaults to [22] when nothing is found.
 	SSHPorts []int
 
@@ -64,6 +65,7 @@ var (
 	interfaceAddrs = defaultInterfaceAddrs
 	diskFree       = DiskFree
 	osHostname     = os.Hostname
+	parentPID      = os.Getppid
 )
 
 // Detect gathers Facts, running independent probes concurrently. Optional
@@ -138,11 +140,12 @@ func (f *Facts) detectOS(ctx context.Context, h host.Host) error {
 	return nil
 }
 
-// probe runs a read-only command with probeTimeout.
+// probe runs a read-only command with probeTimeout, untranslated (ufw
+// localises "Status: active", for example).
 func probe(ctx context.Context, h host.Host, name string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
-	res, err := h.Run(ctx, host.Command{Name: name, Args: args})
+	res, err := h.Run(ctx, host.Command{Name: name, Args: args, Env: []string{"LC_ALL=C"}})
 	return res.Output, err
 }
 
@@ -297,8 +300,17 @@ func detectSSHPorts(ctx context.Context, h host.Host, env func(string) string) [
 		}
 	}
 
+	// Ubuntu starts sshd from ssh.socket, whose ports sshd does not know.
+	if out, err := probe(ctx, h, "systemctl", "show", "ssh.socket", "sshd.socket", "--property=ActiveState,Listen"); err == nil {
+		ports = append(ports, ParseSocketPorts([]byte(out))...)
+	}
+
 	// SSH_CONNECTION: client-ip client-port server-ip server-port
-	if fields := strings.Fields(env("SSH_CONNECTION")); len(fields) == 4 {
+	conn := env("SSH_CONNECTION")
+	if conn == "" {
+		conn = ancestorSSHConnection(h)
+	}
+	if fields := strings.Fields(conn); len(fields) == 4 {
 		if p, ok := parsePort(fields[3]); ok {
 			ports = append(ports, p)
 		}
@@ -321,10 +333,71 @@ func detectSSHPorts(ctx context.Context, h host.Host, env func(string) string) [
 	return slices.Compact(ports)
 }
 
-// ParseSSHPorts extracts Port values from sshd_config syntax or `sshd -T`
-// output ("port 22"). Keywords are case-insensitive, "Port=22" is accepted,
-// comments and invalid ports are ignored. sshd listens on every Port line,
-// so all of them are returned.
+// ancestorSSHConnection returns SSH_CONNECTION from the closest parent process
+// that has it: sudo does not pass it on, but the login shell above sudo (or
+// the tmux server) still carries it.
+func ancestorSSHConnection(h host.Host) string {
+	pid := parentPID()
+	for range 32 {
+		if pid <= 1 {
+			break
+		}
+		dir := "/proc/" + strconv.Itoa(pid)
+		if data, err := h.ReadFile(dir + "/environ"); err == nil {
+			for kv := range strings.SplitSeq(string(data), "\x00") {
+				if v, ok := strings.CutPrefix(kv, "SSH_CONNECTION="); ok {
+					return v
+				}
+			}
+		}
+		// stat is "pid (comm) state ppid ..."; comm may hold spaces and ')'.
+		stat, err := h.ReadFile(dir + "/stat")
+		if err != nil {
+			break
+		}
+		fields := strings.Fields(string(stat[strings.LastIndexByte(string(stat), ')')+1:]))
+		if len(fields) < 2 {
+			break
+		}
+		pid, _ = strconv.Atoi(fields[1])
+	}
+	return ""
+}
+
+// ParseSocketPorts extracts the TCP ports of active units from `systemctl
+// show --property=ActiveState,Listen` output, which has one block per unit
+// with lines like "Listen=[::]:22 (Stream)".
+func ParseSocketPorts(show []byte) []int {
+	var ports []int
+	for unit := range strings.SplitSeq(string(show), "\n\n") {
+		if !slices.Contains(strings.Fields(unit), "ActiveState=active") {
+			continue
+		}
+		for line := range strings.Lines(unit) {
+			if v, ok := strings.CutPrefix(line, "Listen="); ok {
+				if p, ok := addrPort(firstField(v)); ok {
+					ports = append(ports, p)
+				}
+			}
+		}
+	}
+	return ports
+}
+
+// addrPort returns the port of "host:port" or "[ipv6]:port".
+func addrPort(s string) (int, bool) {
+	_, port, err := net.SplitHostPort(s)
+	if err != nil {
+		return 0, false
+	}
+	return parsePort(port)
+}
+
+// ParseSSHPorts extracts the ports from sshd_config syntax or `sshd -T`
+// output: Port values ("port 22") and ListenAddress values that carry their
+// own port ("listenaddress 0.0.0.0:2222"), which override Port. Keywords are
+// case-insensitive, "Port=22" is accepted, comments and invalid ports are
+// ignored. sshd listens on every such line, so all of them are returned.
 func ParseSSHPorts(config []byte) []int {
 	var ports []int
 	for _, line := range strings.Split(string(config), "\n") {
@@ -333,10 +406,19 @@ func ParseSSHPorts(config []byte) []int {
 			continue
 		}
 		key, value, ok := cutKeyword(line)
-		if !ok || !strings.EqualFold(key, "port") {
+		if !ok {
 			continue
 		}
-		if p, ok := parsePort(firstField(value)); ok {
+		var p int
+		switch strings.ToLower(key) {
+		case "port":
+			p, ok = parsePort(firstField(value))
+		case "listenaddress":
+			p, ok = addrPort(firstField(value))
+		default:
+			continue
+		}
+		if ok {
 			ports = append(ports, p)
 		}
 	}

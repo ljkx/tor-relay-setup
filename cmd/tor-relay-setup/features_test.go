@@ -12,10 +12,13 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/ljkx/tor-relay-setup/internal/host"
+	"github.com/ljkx/tor-relay-setup/internal/monitor"
 	"github.com/ljkx/tor-relay-setup/internal/remote"
 	"github.com/ljkx/tor-relay-setup/internal/status"
 	"github.com/ljkx/tor-relay-setup/internal/update"
@@ -67,6 +70,52 @@ func TestNewUsageErrors(t *testing.T) {
 				t.Errorf("unexpected stdout %q", out)
 			}
 		})
+	}
+}
+
+// Every tor_relay_setup_ series the rules, the dashboard and the README name
+// must be in the output of the real command for a relay with a MetricsPort,
+// accounting and a Tor Metrics entry.
+func TestDocumentedMetricsAreExported(t *testing.T) {
+	stubPath(t)
+	serve := func(body []byte) string {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(body) }))
+		t.Cleanup(srv.Close)
+		return srv.URL
+	}
+	page, err := os.ReadFile("../../internal/metrics/testdata/metricsport-0.4.9.13.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fp := strings.Repeat("A", 40)
+	t.Setenv("TOR_RELAY_SETUP_ONIONOO_URL", serve([]byte(`{"relays":[{"fingerprint":"`+fp+`","running":true,"overload_general_timestamp":1790924400000}]}`)))
+	root := fixtureRoot(t, strings.Replace(fixtureTorrc, "FAMILY", famA, 1)+
+		"AccountingMax 100 GBytes\nMetricsPort "+strings.TrimPrefix(serve(page), "http://")+"\n")
+	if err := os.WriteFile(filepath.Join(root, "var/lib/tor/fingerprint"), []byte("FixtureRelay "+fp+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TOR_RELAY_SETUP_ROOT", root)
+	_, out, errOut := runCLI(t, "status", "--dry-run", "--format", "prometheus")
+	if !strings.Contains(out, "tor_relay_setup_metricsport_up{tor_instance=\"default\"} 1") {
+		t.Fatalf("MetricsPort not read (stderr %q):\n%s", errOut, out)
+	}
+
+	name := regexp.MustCompile(`\btor_relay_setup_[a-z0-9_]*[a-z0-9]`)
+	for _, doc := range []string{"prometheus-rules.yml", "grafana-dashboard.json", "README.md"} {
+		data, err := os.ReadFile("../../docs/monitoring/" + doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		names := name.FindAllString(string(data), -1)
+		if len(names) < 10 {
+			t.Errorf("%s: only %d names found", doc, len(names))
+		}
+		slices.Sort(names)
+		for _, n := range slices.Compact(names) {
+			if !strings.Contains(out, "\n"+n+"{") {
+				t.Errorf("%s names %s, which the command does not export", doc, n)
+			}
+		}
 	}
 }
 
@@ -329,6 +378,23 @@ func TestUninstallRemovesProgram(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Both the program and the state it removes belong to the monitoring stack
+// too, so the .deb install (which keeps the program) is refused as well.
+func TestUninstallRefusesOnAMonitoringServer(t *testing.T) {
+	const exe = "/opt/trs-test/tor-relay-setup"
+	for _, dpkg := range []bool{false, true} {
+		fake := uninstallFake(t, exe, dpkg)
+		fake.Files[monitor.FleetUnitPath] = []byte("[Service]\nExecStart=" + exe + " fleet serve\n")
+		err := uninstall(context.Background(), fake, uninstallOptions{Yes: true, Out: io.Discard})
+		if err == nil || !strings.Contains(err.Error(), "monitor uninstall") {
+			t.Errorf("deb %v: err = %v, want a pointer to monitor uninstall", dpkg, err)
+		}
+		if fake.Files[exe] == nil || fake.Files["/var/lib/tor-relay-setup/state.json"] == nil {
+			t.Errorf("deb %v: files were removed anyway", dpkg)
+		}
 	}
 }
 

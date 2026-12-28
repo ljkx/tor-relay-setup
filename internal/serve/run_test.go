@@ -12,6 +12,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"io"
+	"io/fs"
 	"log/slog"
 	"math/big"
 	"net"
@@ -136,7 +137,7 @@ func TestTLSFromFilesReloads(t *testing.T) {
 	h.Files["/tls/cert.pem"], h.Files["/tls/key.pem"] = c1, k1
 	cfg := Defaults()
 	cfg.TLSCert, cfg.TLSKey = "/tls/cert.pem", "/tls/key.pem"
-	tc, err := TLSConfig(cfg, h)
+	tc, err := TLSConfig(cfg, h, slog.New(slog.DiscardHandler))
 	if err != nil || tc == nil || tc.MinVersion != tls.VersionTLS12 {
 		t.Fatalf("%+v %v", tc, err)
 	}
@@ -145,11 +146,11 @@ func TestTLSFromFilesReloads(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.Files["/tls/key.pem"] = []byte("garbage")
-	if _, err := TLSConfig(cfg, h); err == nil {
+	if _, err := TLSConfig(cfg, h, slog.New(slog.DiscardHandler)); err == nil {
 		t.Error("a bad key was accepted")
 	}
 	delete(h.Files, "/tls/cert.pem")
-	if _, err := TLSConfig(cfg, h); err == nil {
+	if _, err := TLSConfig(cfg, h, slog.New(slog.DiscardHandler)); err == nil {
 		t.Error("a missing certificate was accepted")
 	}
 
@@ -173,6 +174,81 @@ func TestTLSFromFilesReloads(t *testing.T) {
 	}
 }
 
+// renewingHost replaces the certificate right after the key was read, as a
+// renewal can, and gives the files a time.
+type renewingHost struct {
+	*host.Fake
+	mtime time.Time
+	renew func()
+}
+
+func (h *renewingHost) ReadFile(p string) ([]byte, error) {
+	data, err := h.Fake.ReadFile(p)
+	if p == "/tls/key.pem" && h.renew != nil {
+		renew := h.renew
+		h.renew = nil
+		renew()
+	}
+	return data, err
+}
+
+func (h *renewingHost) Stat(p string) (fs.FileInfo, error) {
+	info, err := h.Fake.Stat(p)
+	if err != nil {
+		return nil, err
+	}
+	return timedInfo{info, h.mtime}, nil
+}
+
+type timedInfo struct {
+	fs.FileInfo
+	mtime time.Time
+}
+
+func (i timedInfo) ModTime() time.Time { return i.mtime }
+
+func TestTLSRenewalDuringLoadIsNotMissed(t *testing.T) {
+	c1, k1 := selfSigned(t, "one.example.org")
+	c2, k2 := selfSigned(t, "renewed.example.org")
+	clk := &clock{t: time.Now()}
+	h := &renewingHost{Fake: host.NewFake(), mtime: clk.now()}
+	h.Files["/tls/cert.pem"], h.Files["/tls/key.pem"] = c1, k1
+	h.renew = func() {
+		h.Files["/tls/cert.pem"], h.Files["/tls/key.pem"] = c2, k2
+		h.mtime = h.mtime.Add(time.Second)
+	}
+	var log bytes.Buffer
+	r := &certReloader{h: h, certFile: "/tls/cert.pem", keyFile: "/tls/key.pem", now: clk.now, log: slog.New(slog.NewTextHandler(&log, nil))}
+	if _, err := r.load(); err != nil {
+		t.Fatal(err)
+	}
+	served := func() string {
+		clk.add(2 * time.Minute)
+		got, err := r.get(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		leaf, err := x509.ParseCertificate(got.Certificate[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return leaf.Subject.CommonName
+	}
+	if name := served(); name != "renewed.example.org" {
+		t.Errorf("still serves %s", name)
+	}
+	if log.Len() != 0 {
+		t.Errorf("log %s", &log)
+	}
+
+	// A renewal it cannot read keeps the old certificate, and says so.
+	h.Files["/tls/key.pem"] = []byte("garbage")
+	h.mtime = h.mtime.Add(time.Second)
+	if name := served(); name != "renewed.example.org" || !strings.Contains(log.String(), "cannot load the renewed TLS certificate") {
+		t.Errorf("serves %s, log %q", name, &log)
+	}
+}
+
 func TestACMEConfigAndCache(t *testing.T) {
 	h := host.NewFake()
 	cfg, err := Parse([]byte("listen = \"0.0.0.0:443\"\nacme_domains = [\"Fleet.Example.org.\"]\nacme_email = \"ops@example.org\"\nmetrics_token_sha256 = \"" + TokenSum("t") + "\"\n"))
@@ -182,7 +258,7 @@ func TestACMEConfigAndCache(t *testing.T) {
 	if cfg.ACMEDomains[0] != "fleet.example.org" || cfg.ACMECache != DefaultACMECache || cfg.CheckListener() != nil {
 		t.Errorf("%+v", cfg)
 	}
-	tc, err := TLSConfig(cfg, h)
+	tc, err := TLSConfig(cfg, h, slog.New(slog.DiscardHandler))
 	if err != nil || tc == nil || !strings.Contains(strings.Join(tc.NextProtos, ","), "acme-tls/1") {
 		t.Fatalf("acme tls config %+v %v", tc, err)
 	}

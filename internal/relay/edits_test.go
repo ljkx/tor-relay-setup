@@ -33,6 +33,28 @@ func TestExitPolicySettingsRoundTrip(t *testing.T) {
 	}
 }
 
+// Rules without a catch-all go in front of tor's own policy, which stays:
+// operators reject the network of a complaining provider that way.
+func TestExtraExitRules(t *testing.T) {
+	rules := []string{"reject 198.51.100.0/24:*", "reject *:25"}
+	for _, p := range []ExitPolicy{PolicyReduced, PolicyDefault} {
+		doc := exitDoc(p, rules)
+		got, lines := doc.ExitPolicySettings()
+		if got != p || !slices.Equal(lines, rules) {
+			t.Fatalf("%s: ExitPolicySettings = %s %q", p, got, lines)
+		}
+		doc.SetExitPolicy(got, lines, true) // the operator only turns IPv6Exit on
+		if got, lines = doc.ExitPolicySettings(); got != p || !slices.Equal(lines, rules) {
+			t.Errorf("%s after an edit: %s %q\n%s", p, got, lines, doc.Bytes())
+		}
+	}
+	for _, bad := range [][]string{{"reject *:*"}, {"accept *4:*", "accept *6:*"}, {"nonsense"}} {
+		if _, err := NormalizeRules(bad); err == nil {
+			t.Errorf("NormalizeRules accepted %q", bad)
+		}
+	}
+}
+
 func TestActsAsExit(t *testing.T) {
 	for torrc, want := range map[string]bool{
 		"ORPort 9001\n":                                                   false,
@@ -45,6 +67,9 @@ func TestActsAsExit(t *testing.T) {
 		"ORPort 9001\nExitRelay auto\nExitPolicy accept *:443\n":          true,
 		"ORPort 9001\nExitPolicy reject *:25\nExitPolicy accept *:*\n":    true,
 		"ORPort 9001\nReducedExitPolicy 1\n":                              true,
+		"ORPort 9001\nIPv6Exit 1\n":                                       true,
+		"ORPort 9001\nExitPolicy reject *:25\n":                           true, // tor appends its default policy
+		"ORPort 9001\nExitPolicy reject *4:*, reject *6:*\n":              false,
 		"ORPort 9001\n# ExitRelay 1\n#ExitPolicy accept *:*\n":            false,
 		"ORPort 9001\nexitrelay 1\n":                                      true,
 		"ORPort 9001\nExitPolicy ACCEPT6 [2001:db8::]/32:*, reject *:*\n": true,

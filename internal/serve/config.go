@@ -396,7 +396,9 @@ func splitLines(data []byte) []string {
 func joinLines(lines []string) []byte { return []byte(strings.Join(lines, "\n") + "\n") }
 
 // WriteConfig stores serve.toml with mode 0600, creating its directory
-// (0750) when it does not exist yet.
+// (0750) when it does not exist yet. An existing file keeps its owner: root
+// edits it with fleet serve passwd and token, but the service reads it as
+// its own user.
 func WriteConfig(h host.Host, path string, data []byte) error {
 	dir := filepath.Dir(path)
 	if _, err := h.Stat(dir); errors.Is(err, fs.ErrNotExist) {
@@ -404,7 +406,7 @@ func WriteConfig(h host.Host, path string, data []byte) error {
 			return err
 		}
 	}
-	_, err := h.WriteFile(path, data, host.FileOptions{Mode: 0o600})
+	_, err := h.WriteFile(path, data, host.FileOptions{Mode: 0o600, KeepOwner: true})
 	return err
 }
 

@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -15,10 +17,11 @@ import (
 	"github.com/ljkx/tor-relay-setup/internal/config"
 	"github.com/ljkx/tor-relay-setup/internal/family"
 	"github.com/ljkx/tor-relay-setup/internal/host"
+	"github.com/ljkx/tor-relay-setup/internal/plan"
 )
 
 var (
-	testID  = strings.Repeat("F", 42) + "a"
+	testID  = family.IDFromSecret(testKey)
 	testKey = func() []byte {
 		k := make([]byte, 96)
 		copy(k, family.KeyHeader)
@@ -51,12 +54,68 @@ type sim struct {
 	noSudo    map[string]bool
 	failApply map[string]bool
 	badKey    bool
+	keys      map[string]map[string]bool   // host → installed family key files
 	uploads   map[string]map[string][]byte // host → file name → content
 	calls     []string                     // "host kind"
 }
 
 func newSim() *sim {
-	return &sim{arch: map[string]string{}, user: map[string]bool{}, noSudo: map[string]bool{}, failApply: map[string]bool{}, uploads: map[string]map[string][]byte{}}
+	return &sim{arch: map[string]string{}, user: map[string]bool{}, noSudo: map[string]bool{}, failApply: map[string]bool{}, keys: map[string]map[string]bool{}, uploads: map[string]map[string][]byte{}}
+}
+
+const testKeyPath = "/var/lib/tor/keys/fleet.secret_family_key"
+
+func (s *sim) install(dest, keyPath string) {
+	if s.keys[dest] == nil {
+		s.keys[dest] = map[string]bool{}
+	}
+	s.keys[dest][keyPath] = true
+}
+
+// lookup answers familyKeyScript.
+func (s *sim) lookup(dest, script string) string {
+	if s.noSudo[dest] {
+		return ""
+	}
+	for p := range s.keys[dest] {
+		if strings.Contains(script, "test -e "+p+";") {
+			return "TRS-FAMILY-KEY yes\n"
+		}
+	}
+	return "TRS-FAMILY-KEY no\n"
+}
+
+// applyFamily does what the uploaded config's family settings do in a real
+// apply: the preflight check, then the key is installed.
+func (s *sim) applyFamily(dest string, dryRun bool) error {
+	setup, err := config.Parse(s.uploads[dest]["relay.toml"])
+	if err != nil {
+		return err
+	}
+	h := host.NewFake()
+	for p := range s.keys[dest] {
+		if !s.noSudo[dest] {
+			h.Files[p] = testKey
+		}
+	}
+	if err := plan.CheckFamily(h, setup); err != nil {
+		return err
+	}
+	name := setup.Family.KeyName + secretSuffix
+	switch setup.Family.Mode {
+	case "generate":
+	case "import":
+		name = path.Base(setup.Family.ImportKey)
+		if s.uploads[dest][name] == nil && !s.keys[dest][setup.Family.ImportKey] {
+			return fmt.Errorf("open %s: no such file or directory", setup.Family.ImportKey)
+		}
+	default:
+		return nil
+	}
+	if !dryRun {
+		s.install(dest, path.Join(setup.Instance().KeyDir, name))
+	}
+	return nil
 }
 
 func tmpFor(dest string) string { return "/tmp/tor-relay-setup." + strings.ReplaceAll(dest, "@", "_") }
@@ -72,9 +131,7 @@ func (s *sim) handle(c host.Command) (host.Result, error) {
 		target := c.Args[len(c.Args)-1]
 		dest, _, _ := strings.Cut(target, ":")
 		s.calls = append(s.calls, dest+" scp")
-		if s.uploads[dest] == nil {
-			s.uploads[dest] = map[string][]byte{}
-		}
+		s.uploads[dest] = map[string][]byte{}
 		start := 0
 		for i, a := range c.Args {
 			if a == "--" {
@@ -109,11 +166,21 @@ func (s *sim) handle(c host.Command) (host.Result, error) {
 			} else {
 				out += "TRS-UID 0\n"
 			}
-			return host.Result{Output: out + "TRS-TMP " + tmpFor(dest) + "\n"}, nil
+			out += "TRS-TMP " + tmpFor(dest) + "\n"
+			if strings.Contains(script, "TRS-FAMILY-KEY") {
+				out += s.lookup(dest, script)
+			}
+			return host.Result{Output: out}, nil
+		case strings.Contains(script, "TRS-FAMILY-KEY"):
+			s.calls = append(s.calls, dest+" lookup")
+			return host.Result{Output: s.lookup(dest, script)}, nil
 		case strings.Contains(script, "apply --config"):
 			s.calls = append(s.calls, dest+" apply")
 			if s.failApply[dest] {
 				return fail(1, "[1/9] Checking the system\n      FAILED: boom\n")
+			}
+			if err := s.applyFamily(dest, strings.Contains(script, "--dry-run")); err != nil {
+				return fail(1, "[1/9] Checking the system\n      FAILED: "+err.Error()+"\n")
 			}
 			return host.Result{Output: "[1/9] Checking the system\nRelay configured.\n"}, nil
 		case strings.Contains(script, "TRS-KEY-BEGIN"):
@@ -122,7 +189,7 @@ func (s *sim) handle(c host.Command) (host.Result, error) {
 			if s.badKey {
 				key = base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("not a key "), 10))
 			}
-			return host.Result{Output: "TRS-KEY-BEGIN\n" + key[:40] + "\n" + key[40:] + "\nTRS-KEY-END\nTRS-ID " + testID + "\n"}, nil
+			return host.Result{Output: "TRS-KEY-BEGIN\n" + key[:40] + "\n" + key[40:] + "\nTRS-KEY-END\n"}, nil
 		case strings.HasPrefix(script, "sh -c 'rm -rf -- "):
 			s.calls = append(s.calls, dest+" cleanup")
 			return host.Result{}, nil
@@ -222,19 +289,19 @@ func TestFleetGenerateSharesTheFamily(t *testing.T) {
 	// argv: separate entries, ConnectTimeout, no host key overrides.
 	for _, c := range f.fake.Commands {
 		joined := strings.Join(c.Args, " ")
-		if !strings.Contains(joined, "-o ConnectTimeout=10 --") || strings.Contains(joined, "StrictHostKeyChecking") || strings.Contains(joined, "BatchMode") {
+		if !strings.Contains(joined, strings.Join(sshOptions, " ")+" --") || strings.Contains(joined, "StrictHostKeyChecking") || strings.Contains(joined, "BatchMode") {
 			t.Errorf("unexpected options: %s", c.String())
 		}
 	}
 	probe := f.fake.Commands[0]
-	if probe.Name != "ssh" || probe.Args[3] != "root@relay-1" || !strings.HasPrefix(probe.Args[4], "sh -c '") {
+	if probe.Name != "ssh" || probe.Args[len(probe.Args)-2] != "root@relay-1" || !strings.HasPrefix(script(probe), "sh -c '") {
 		t.Errorf("probe argv = %q", probe.Args)
 	}
 	scp := f.fake.Commands[1]
 	if scp.Name != "scp" || scp.Args[0] != "-q" || scp.Args[len(scp.Args)-1] != "root@relay-1:"+tmpFor("root@relay-1")+"/" {
 		t.Errorf("scp argv = %q", scp.Args)
 	}
-	apply1, apply2 := f.fake.Commands[2].Args[4], f.fake.Commands[6].Args[4]
+	apply1, apply2 := script(f.fake.Commands[2]), script(f.fake.Commands[6])
 	if strings.Contains(apply1, "sudo") || !strings.Contains(apply1, `apply --config "$tmp/relay.toml" --yes --plain`) || strings.Contains(apply1, "--dry-run") {
 		t.Errorf("root host apply = %s", apply1)
 	}
@@ -258,6 +325,9 @@ func TestFleetGenerateSharesTheFamily(t *testing.T) {
 		t.Errorf("protocol lines or the secret key leaked into the output:\n%s", out)
 	}
 }
+
+// script is the remote script of an ssh command.
+func script(c host.Command) string { return c.Args[len(c.Args)-1] }
 
 func keys(m map[string][]byte) []string {
 	var out []string
@@ -284,9 +354,9 @@ func TestFleetDryRun(t *testing.T) {
 		}
 	}
 	for _, c := range f.fake.Commands {
-		if c.Name == "ssh" && strings.Contains(c.Args[4], "apply --config") {
-			if !strings.Contains(c.Args[4], "--yes --plain --dry-run") || strings.Contains(c.Args[4], "sudo") {
-				t.Errorf("dry-run apply = %s", c.Args[4])
+		if c.Name == "ssh" && strings.Contains(script(c), "apply --config") {
+			if !strings.Contains(script(c), "--yes --plain --dry-run") || strings.Contains(script(c), "sudo") {
+				t.Errorf("dry-run apply = %s", script(c))
 			}
 		}
 	}
@@ -418,14 +488,41 @@ func TestFleetImportLocalKey(t *testing.T) {
 		}
 	}
 
-	// A key without a FamilyId is refused before connecting anywhere.
-	if err := os.Remove(filepath.Join(f.dir, "ops.public_family_id")); err != nil {
+	// The secret key alone is enough: tor needs no more, and neither do we.
+	public := filepath.Join(f.dir, "ops.public_family_id")
+	if err := os.Remove(public); err != nil {
 		t.Fatal(err)
 	}
-	f.sim.calls = nil
-	if _, err := f.apply(t, Options{ConfigPath: cfg, Hosts: []string{"relay-1"}}); err == nil || !strings.Contains(err.Error(), "no FamilyId") {
-		t.Errorf("err = %v", err)
+	if _, err := f.apply(t, Options{ConfigPath: cfg, Hosts: []string{"relay-1"}}); err != nil {
+		t.Errorf("without the public file: %v", err)
 	}
+	if got := string(f.sim.uploads["relay-1"]["ops.public_family_id"]); got != testID+"\n" {
+		t.Errorf("uploaded FamilyId %q, want the key's own %q", got, testID)
+	}
+}
+
+// A FamilyId that is not the key's own would leave every relay in no family
+// at all, and the file installed next to the key would hide it from status.
+func TestFleetImportRefusesAnotherFamilysID(t *testing.T) {
+	f := newFixture(t)
+	other := strings.Repeat("F", 42) + "A"
+	keyPath := filepath.Join(f.dir, "ops.secret_family_key")
+	if err := os.WriteFile(keyPath, testKey, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := baseConfig + "\n[family]\nmode = \"import\"\nimport_key = \"" + keyPath + "\"\n"
+	check := func(name, body string) {
+		t.Helper()
+		_, err := f.apply(t, Options{ConfigPath: f.config(t, body), Hosts: []string{"relay-1", "relay-2"}})
+		if err == nil || !strings.Contains(err.Error(), testID) || !strings.Contains(err.Error(), other) {
+			t.Errorf("%s: err = %v, want both FamilyIds", name, err)
+		}
+	}
+	check("family.family_id", cfg+"family_id = \""+other+"\"\n")
+	if err := os.WriteFile(filepath.Join(f.dir, "ops.public_family_id"), []byte(other+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	check("public file", cfg)
 	if len(f.sim.calls) != 0 {
 		t.Errorf("connected despite a bad key: %q", f.sim.calls)
 	}
@@ -520,6 +617,46 @@ func needSh(t *testing.T) {
 	t.Helper()
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("no sh")
+	}
+}
+
+// TestFamilyKeyScriptRuns runs the lookup with stubs for id and sudo, as
+// root, as a sudo user, and as a user who may not look.
+func TestFamilyKeyScriptRuns(t *testing.T) {
+	needSh(t)
+	key := filepath.Join(t.TempDir(), "it's.secret_family_key")
+	bin := t.TempDir()
+	stub := func(name, body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	const noSudo, sudo = "exit 1", `[ "$1" = -n ] && shift && exec "$@"`
+	for _, tt := range []struct{ name, uid, sudo, want string }{
+		{"root", "0", noSudo, "no"},
+		{"sudo user", "1000", sudo, "no"},
+		{"no sudo", "1000", noSudo, ""},
+		{"root, installed", "0", noSudo, "yes"},
+		{"sudo user, installed", "1000", sudo, "yes"},
+		{"no sudo, installed", "1000", noSudo, ""},
+	} {
+		stub("id", "echo "+tt.uid)
+		stub("sudo", tt.sudo)
+		if strings.Contains(tt.name, "installed") {
+			if err := os.WriteFile(key, testKey, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		want := ""
+		if tt.want != "" {
+			want = "TRS-FAMILY-KEY " + tt.want + "\n"
+		}
+		out, err := exec.Command("sh", "-c", familyKeyScript(key)).CombinedOutput()
+		if err != nil || string(out) != want {
+			t.Errorf("%s: %q, %v; want %q", tt.name, out, err, want)
+		}
 	}
 }
 

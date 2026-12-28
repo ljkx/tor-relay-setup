@@ -31,6 +31,8 @@ privacy = false
 
 # /metrics needs "Authorization: Bearer TOKEN". Only on a loopback listener
 # may it be opened with metrics_auth = false (e.g. for a local Prometheus).
+# Requests a reverse proxy passed on (X-Forwarded-For or Forwarded) still need
+# the token.
 # metrics_auth = false
 
 # SHA-256 of the metrics token; written by `fleet serve token`.

@@ -214,7 +214,7 @@ func TestDetect(t *testing.T) {
 	f.Paths["sshd"] = true
 	f.Paths["ufw"] = true
 	f.Handler = func(c host.Command) (host.Result, error) {
-		switch c.String() {
+		switch argv(c) {
 		case "dpkg --print-architecture":
 			return host.Result{Output: "arm64\n"}, nil
 		case "sshd -T":
@@ -271,7 +271,7 @@ func TestDetectFallbacks(t *testing.T) {
 	f.Files["/usr/lib/os-release"] = []byte("ID=debian\nVERSION_ID=13\n")
 	f.Paths["lsb_release"] = true
 	f.Handler = func(c host.Command) (host.Result, error) {
-		if c.String() == "lsb_release -cs" {
+		if argv(c) == "lsb_release -cs" {
 			return host.Result{Output: "trixie\n"}, nil
 		}
 		return host.Result{}, errors.New("not found") // dpkg fails too

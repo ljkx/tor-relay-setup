@@ -2,10 +2,6 @@
 ────────────────────────────────────────────────────────────────────────────────────────────────────
  Relay configured 3/3 · 9.0s  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-  ✓ First                                                                                     1.5s
-  ✓ Second                                                                                    3.0s
-  ✓ Third                                                                                     4.5s
-
 ╭────────────────────────────────────────────────────────────────────────────────────────────────╮
 │ Your relay                                                                                     │
 │ Nickname      TestRelay                                                                        │
@@ -16,6 +12,10 @@
 │ Relay Search lists new relays after about 3 hours; traffic ramps up over days.                 │
 │ Open the operator console any time with: sudo tor-relay-setup                                  │
 ╰────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+  ✓ First                                                                                     1.5s
+  ✓ Second                                                                                    3.0s
+  ✓ Third                                                                                     4.5s
 
 
 

@@ -279,7 +279,7 @@ func TestValidate(t *testing.T) {
 			c.Bandwidth = Bandwidth{Mode: BandwidthAccounting}
 		}, wantErr: []string{"AccountingMaxGBytes"}},
 		{name: "bad rule", mutate: func(c *Config) {
-			c.Bandwidth = Bandwidth{Mode: BandwidthAccounting, AccountingMaxGBytes: 5, AccountingRule: "in"}
+			c.Bandwidth = Bandwidth{Mode: BandwidthAccounting, AccountingMaxGBytes: 5, AccountingRule: "average"}
 		}, wantErr: []string{"AccountingRule"}},
 		{name: "bad bandwidth mode", mutate: func(c *Config) { c.Bandwidth.Mode = "turbo" }, wantErr: []string{"bandwidth Mode"}},
 		{name: "several errors reported together", mutate: func(c *Config) {

@@ -75,7 +75,11 @@ func WritePrometheusAll(w io.Writer, reports []Report) error {
 
 	gauge("up", "1 when tor-relay-setup collected this report.", one(func(Report) int64 { return 1 }))
 	gauge("info", "Relay identity and tor version; the value is always 1.", func(r Report) []sample {
-		return []sample{{labels: [][2]string{{"version", r.Tor.Version}, {"nickname", r.Relay.Nickname}, {"fingerprint", r.Relay.Fingerprint}}, value: 1}}
+		fp := r.Relay.Fingerprint
+		if r.Bridge != nil {
+			fp = r.Bridge.HashedFingerprint // a bridge's own never leaves the host
+		}
+		return []sample{{labels: [][2]string{{"version", r.Tor.Version}, {"nickname", r.Relay.Nickname}, {"fingerprint", fp}}, value: 1}}
 	})
 	gauge("relay_configured", "1 when the instance's torrc configures an ORPort.", flag(func(r Report) bool { return r.Relay.Configured }))
 	gauge("tor_installed", "1 when the tor binary runs.", flag(func(r Report) bool { return r.Tor.Installed }))
@@ -84,7 +88,7 @@ func WritePrometheusAll(w io.Writer, reports []Report) error {
 	gauge("listener", "1 when something listens on the ORPort, per address family.",
 		fam(func(r Report) bool { return r.Listener.IPv4 }, func(r Report) bool { return r.Listener.IPv6 }))
 	gauge("reachable", "1 when the ORPort is reachable from outside: Tor's self-test confirmed it, or (IPv4) the relay runs in the consensus; tor self-tests only at startup.",
-		fam(func(r Report) bool { v, _ := r.ReachabilityVerdict(); return v == ReachYes }, func(r Report) bool { return r.Reachability.IPv6 }))
+		fam(func(r Report) bool { v, _ := r.ReachabilityVerdict(); return v == ReachYes || r.Reachability.IPv4 }, func(r Report) bool { return r.Reachability.IPv6 }))
 	gauge("reachability_failed", "1 when Tor reported that its ORPort self-test failed.", flag(func(r Report) bool { return r.Reachability.Failed }))
 	gauge("family_ids", "Number of FamilyId lines in torrc.", one(func(r Report) int64 { return int64(len(r.Family.IDs)) }))
 	gauge("family_keys_missing", "Number of configured FamilyIds without an installed secret family key.",
@@ -96,9 +100,14 @@ func WritePrometheusAll(w io.Writer, reports []Report) error {
 		if r.Relay.Fingerprint == "" || r.DirectoryError != "" {
 			return nil
 		}
-		return []sample{{value: b2i(r.Directory != nil)}}
+		return []sample{{value: b2i(r.Directory != nil || r.BridgeDirectory != nil)}}
 	})
-	gauge("directory_running", "1 when Tor Metrics reports the relay as running.", listed(func(r Report) int64 { return b2i(r.Directory.Running) }))
+	gauge("directory_running", "1 when Tor Metrics reports the relay as running.", func(r Report) []sample {
+		if r.BridgeDirectory != nil {
+			return []sample{{value: b2i(r.BridgeDirectory.Running)}}
+		}
+		return listed(func(r Report) int64 { return b2i(r.Directory.Running) })(r)
+	})
 	gauge("consensus_weight", "Consensus weight reported by Tor Metrics.", listed(func(r Report) int64 { return r.Directory.ConsensusWeight }))
 	gauge("advertised_bandwidth_bytes", "Advertised bandwidth in bytes per second, reported by Tor Metrics.",
 		listed(func(r Report) int64 { return r.Directory.AdvertisedBandwidth }))

@@ -23,6 +23,7 @@ type review struct {
 	ready   bool
 	confirm bool
 	problem string
+	lost    []string // settings of the current torrc the new one will not have
 }
 
 func newReview(a *App, s config.Setup, back *wizard) *review {
@@ -35,9 +36,13 @@ func newReview(a *App, s config.Setup, back *wizard) *review {
 	} else if err := plan.Conflicts(s, plan.OtherInstances(a.opt.Host, s.Instance())); err != nil {
 		r.problem = err.Error()
 	}
+	cfg := s.RelayConfig(nil)
+	r.lost = plan.LostSettings(a.opt.Host, s.Instance(), cfg.Render(program(a.opt.Version), time.Now()))
 	r.resize(a)
 	return r
 }
+
+func (r *review) scrolls() {}
 
 func (r *review) resize(a *App) {
 	r.vp.SetWidth(a.contentWidth())
@@ -110,18 +115,18 @@ func (r *review) render(a *App) string {
 	}
 
 	bw, _ := s.Bandwidth.Resolve()
-	bwText, capText := "no limit", "none"
+	bwText, monthly := "no limit", "none"
 	switch bw.Mode {
 	case relay.BandwidthSteady:
 		bwText = fmt.Sprintf("≈ %.1f Mbit/s steady", relay.MbitFromKBytes(bw.RateKBytes))
-		capText = fmt.Sprintf("%d GBytes/month (safety cap)", bw.AccountingMaxGBytes)
+		monthly = capText(bw) + " (safety cap)"
 	case relay.BandwidthManual:
 		bwText = fmt.Sprintf("%d Mbit/s, burst %d", bw.RateMbit, bw.BurstMbit)
 	case relay.BandwidthAccounting:
 		bwText = "full speed"
 	}
-	if capText == "none" && bw.AccountingMaxGBytes > 0 {
-		capText = fmt.Sprintf("%d GBytes/month", bw.AccountingMaxGBytes)
+	if monthly == "none" && bw.AccountingMaxGBytes > 0 {
+		monthly = capText(bw)
 	}
 	host := "unchanged"
 	if s.System.Hostname != "" {
@@ -129,7 +134,7 @@ func (r *review) render(a *App) string {
 	}
 	sysRows := [][2]string{
 		{"Bandwidth", bwText},
-		{"Monthly cap", capText},
+		{"Traffic cap", monthly},
 		{"Updates", yesNo(s.System.UnattendedUpgrades) + " (security + Tor Project)"},
 		{"Firewall", s.System.Firewall},
 		{"MetricsPort", map[bool]string{true: s.RelayConfig(nil).MetricsPort + " (local only)", false: "off"}[s.Relay.MetricsPort]},
@@ -185,6 +190,14 @@ func (r *review) render(a *App) string {
 		}
 		parts = append(parts, panel(t, "Advice", ab.String(), w, false))
 	}
+	if len(r.lost) > 0 {
+		var lb strings.Builder
+		for _, l := range r.lost {
+			lb.WriteString(t.WarnText.Render(iconWarn+" "+truncate(l, w-7)) + "\n")
+		}
+		lb.WriteString(t.Subtle.Render("These lines of the current torrc are not part of this setup and will be gone; a backup of the file is kept. The console's Edit settings changes a relay without replacing its torrc."))
+		parts = append(parts, panel(t, "Not carried over", lb.String(), w, true))
+	}
 	parts = append(parts,
 		panel(t, fmt.Sprintf("What will change (%d)", len(plan.Changes(steps))), changes.String(), w, false),
 		panel(t, s.Instance().TorrcPath, torrc, w, false),
@@ -204,7 +217,7 @@ func (r *review) update(a *App, msg tea.Msg) (screen, tea.Cmd) {
 	case tea.KeyPressMsg:
 		if r.confirm {
 			switch msg.String() {
-			case "y", "enter":
+			case "y":
 				ap := newApply(a, r.setup)
 				return ap, ap.start(a)
 			default:

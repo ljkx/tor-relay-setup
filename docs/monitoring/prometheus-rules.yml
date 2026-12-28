@@ -9,11 +9,12 @@
 # README set it; rules match per (instance, tor_instance).
 #
 # Check with: promtool check rules prometheus-rules.yml
+#             promtool test rules dev/relay-rules.test.yml
 groups:
   - name: tor-relay-setup
     rules:
       - alert: TorRelayStatusStale
-        expr: time() - node_textfile_mtime_seconds{file="tor_relay.prom"} > 900
+        expr: time() - node_textfile_mtime_seconds{file=~"(.*/)?tor_relay[.]prom"} > 900
         for: 5m
         labels:
           severity: warning
@@ -40,13 +41,13 @@ groups:
           description: "tor runs but has not opened its ORPort."
 
       - alert: TorRelayUnreachable
-        expr: tor_relay_setup_reachability_failed == 1 and on (instance, tor_instance) tor_relay_setup_reachable{family="ipv4"} == 0
+        expr: tor_relay_setup_reachability_failed == 1
         for: 30m
         labels:
           severity: critical
         annotations:
           summary: "The ORPort of {{ $labels.instance }}{{ with $labels.tor_instance }} ({{ . }}){{ end }} is not reachable from outside"
-          description: "Tor's self-test failed; the relay will not be published. Check the firewall and provider firewall for inbound TCP to the ORPort."
+          description: "Tor's self-test failed for IPv4 or IPv6 (sudo tor-relay-setup status says which); the relay will not be published. Check the firewall and provider firewall for inbound TCP to the ORPort."
 
       - alert: TorRelayNotRunningInConsensus
         expr: tor_relay_setup_directory_running == 0
@@ -112,11 +113,20 @@ groups:
           description: "Tor published overload-general in the last 72 hours (OOM, dropped ntor onionskins, or TCP port exhaustion). See https://support.torproject.org/relays/performance/overloaded/"
 
       - alert: TorRelayOverloadSignal
-        expr: tor_relay_setup_overload_signal{signal!="rate_limited"} == 1
+        expr: |
+          label_replace(
+              sum by (instance, tor_instance) (increase(tor_relay_setup_overload_onionskins_dropped_total{type=~"ntor|ntor_v3"}[6h]))
+              / sum by (instance, tor_instance) (
+                increase(tor_relay_setup_overload_onionskins_dropped_total{type=~"ntor|ntor_v3"}[6h])
+                + increase(tor_relay_setup_overload_onionskins_processed_total{type=~"ntor|ntor_v3"}[6h])
+              ) >= 0.01, "signal", "onionskins_dropped", "", "")
+          or label_replace(sum by (instance, tor_instance) (increase(tor_relay_setup_overload_oom_bytes_total[1h])) > 0, "signal", "oom", "", "")
+          or label_replace(sum by (instance, tor_instance) (increase(tor_relay_setup_overload_tcp_exhaustion_total[1h])) > 0, "signal", "tcp_exhaustion", "", "")
+          or label_replace(max by (instance, tor_instance) (tor_relay_setup_overload_sockets_open / tor_relay_setup_overload_sockets_limit) >= 0.9, "signal", "sockets_exhausted", "", "")
         labels:
           severity: warning
         annotations:
-          summary: "tor on {{ $labels.instance }}{{ with $labels.tor_instance }} ({{ . }}){{ end }} reports {{ $labels.signal }} ({{ $labels.line }})"
+          summary: "tor on {{ $labels.instance }}{{ with $labels.tor_instance }} ({{ . }}){{ end }} reports {{ $labels.signal }}"
           description: "Run: sudo tor-relay-setup alert run --dry-run for the explanation and remedy."
 
       - alert: TorRelayAccountingHigh

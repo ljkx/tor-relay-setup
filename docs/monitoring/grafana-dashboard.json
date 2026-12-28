@@ -252,14 +252,18 @@
     {
       "type": "timeseries",
       "title": "Overload signals (textfile)",
-      "description": "1 while an overload signal fired between two tor-relay-setup runs (tor_relay_setup_overload_signal); works without scraping the MetricsPort.",
+      "description": "1 while one of tor's overload counters rose in the last hour (the overload_*_total series), or at least 90% of its sockets are open; works without scraping the MetricsPort.",
       "id": 12,
       "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
       "gridPos": { "h": 8, "w": 8, "x": 8, "y": 24 },
       "fieldConfig": { "defaults": { "unit": "short", "min": 0, "max": 1, "custom": { "drawStyle": "line", "lineInterpolation": "stepAfter", "lineWidth": 2, "fillOpacity": 30 } }, "overrides": [] },
       "options": { "legend": { "displayMode": "list", "placement": "bottom" }, "tooltip": { "mode": "multi", "sort": "desc" } },
       "targets": [
-        { "refId": "A", "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" }, "expr": "tor_relay_setup_overload_signal{instance=~\"$instance\",tor_instance=~\"$tor_instance\"} == 1", "legendFormat": "{{instance}} {{tor_instance}} {{signal}}" }
+        { "refId": "A", "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" }, "expr": "sum by (instance, tor_instance) (increase(tor_relay_setup_overload_onionskins_dropped_total{type=~\"ntor|ntor_v3\",instance=~\"$instance\",tor_instance=~\"$tor_instance\"}[1h])) > bool 0", "legendFormat": "{{instance}} {{tor_instance}} onionskins_dropped" },
+        { "refId": "B", "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" }, "expr": "sum by (instance, tor_instance) (increase(tor_relay_setup_overload_oom_bytes_total{instance=~\"$instance\",tor_instance=~\"$tor_instance\"}[1h])) > bool 0", "legendFormat": "{{instance}} {{tor_instance}} oom" },
+        { "refId": "C", "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" }, "expr": "sum by (instance, tor_instance) (increase(tor_relay_setup_overload_tcp_exhaustion_total{instance=~\"$instance\",tor_instance=~\"$tor_instance\"}[1h])) > bool 0", "legendFormat": "{{instance}} {{tor_instance}} tcp_exhaustion" },
+        { "refId": "D", "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" }, "expr": "sum by (instance, tor_instance) (increase(tor_relay_setup_overload_rate_limit_reached_total{instance=~\"$instance\",tor_instance=~\"$tor_instance\"}[1h])) > bool 0", "legendFormat": "{{instance}} {{tor_instance}} rate_limited" },
+        { "refId": "E", "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" }, "expr": "tor_relay_setup_overload_sockets_open{instance=~\"$instance\",tor_instance=~\"$tor_instance\"} / tor_relay_setup_overload_sockets_limit{instance=~\"$instance\",tor_instance=~\"$tor_instance\"} >= bool 0.9", "legendFormat": "{{instance}} {{tor_instance}} sockets_exhausted" }
       ]
     },
     {

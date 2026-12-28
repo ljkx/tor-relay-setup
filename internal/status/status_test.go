@@ -59,6 +59,7 @@ AccountingMax 8381 GBytes
 	selfTestV4 = "2026-03-04T05:10:00+0000 relay Tor[812]: Self-testing indicates your ORPort 203.0.113.5:9001 is reachable from the outside. Excellent.\n"
 	selfTestV6 = "2026-03-04T05:11:00+0000 relay Tor[812]: Self-testing indicates your ORPort [2001:db8::1]:9001 is reachable from the outside. Excellent. Publishing server descriptor.\n"
 	selfFailed = "2026-03-04T06:00:00+0000 relay Tor[812]: Your server has not managed to confirm reachability for its ORPort(s) at 203.0.113.5:9001. Relays do not publish descriptors until their ORPort and DirPort are reachable.\n"
+	selfFailV6 = "2026-03-04T06:00:00+0000 relay Tor[812]: Your server has not managed to confirm reachability for its ORPort(s) at [2001:db8::1]:9001. Relays do not publish descriptors until their ORPort and DirPort are reachable.\n"
 	bootstrap  = "2026-03-04T05:00:00+0000 relay Tor[812]: Bootstrapped 100% (done): Done\n"
 )
 
@@ -322,11 +323,22 @@ func TestCollectWarnings(t *testing.T) {
 			},
 		},
 		{
-			name:   "failure notice after an IPv4 success is not a warning",
+			name:   "failure notice after an IPv4 success",
 			mutate: func(fx *fixture) { fx.journal = selfTestV4 + selfFailed },
+			want:   []string{"reachable from outside over IPv4"},
 			check: func(t *testing.T, r Report) {
-				if rc := r.Reachability; !rc.IPv4 || !rc.Failed || rc.IPv6 {
+				if rc := r.Reachability; rc.IPv4 || !rc.Failed || rc.IPv6 {
 					t.Errorf("Reachability = %+v", rc)
+				}
+			},
+		},
+		{
+			name:   "IPv6 failure keeps the relay unpublished although IPv4 works",
+			mutate: func(fx *fixture) { fx.journal = selfTestV4 + selfFailV6 },
+			want:   []string{"reachable from outside over IPv6"},
+			check: func(t *testing.T, r Report) {
+				if v, text := r.ReachabilityVerdict(); v != ReachNo || text != "NOT reachable from outside over IPv6" || !r.Reachability.IPv4 {
+					t.Errorf("verdict %d %q, %+v", v, text, r.Reachability)
 				}
 			},
 		},
@@ -593,7 +605,37 @@ func TestReachabilityVerdict(t *testing.T) {
 		t.Errorf("a failed self-test wins over Tor Metrics: %d", v)
 	}
 	r.Reachability.IPv4 = true
+	if v, _ := r.ReachabilityVerdict(); v != ReachNo {
+		t.Errorf("IPv4 works, but tor publishes nothing until IPv6 does too: %d", v)
+	}
+	r.Reachability.Failed = false
 	if v, _ := r.ReachabilityVerdict(); v != ReachYes {
 		t.Errorf("a passed self-test: %d", v)
+	}
+}
+
+// A restart and a probe that times out on a busy server are no evidence that
+// tor is down or missing.
+func TestCollectUndecidedProbes(t *testing.T) {
+	t.Parallel()
+	fx := goodFixture()
+	fx.active = false
+	f := fx.fake()
+	base := f.Handler
+	f.Handler = func(c host.Command) (host.Result, error) {
+		switch {
+		case c.Name == "tor":
+			return host.Result{}, fmt.Errorf("tor: %w", context.DeadlineExceeded)
+		case c.Name == "systemctl" && c.Args[0] == "show":
+			return host.Result{Output: "ActiveState=deactivating\nSubState=stop-sigterm\n"}, nil
+		}
+		return base(c)
+	}
+	r := collect(t, f, Options{})
+	if r.Service.Active || !r.Service.Settling || r.Tor.Installed || !r.Tor.TimedOut {
+		t.Errorf("service %+v, tor %+v", r.Service, r.Tor)
+	}
+	if hasWarning(r, "is not running") || hasWarning(r, "not installed") || !hasWarning(r, "is starting or stopping") || !hasWarning(r, "did not answer in time") {
+		t.Errorf("warnings %q", r.Warnings)
 	}
 }

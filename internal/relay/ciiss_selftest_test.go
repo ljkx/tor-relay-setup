@@ -45,6 +45,9 @@ func TestParseSelfTest(t *testing.T) {
 		failNew  = "Oct 01 13:00:00.000 [warn] Your server has not managed to confirm reachability for its ORPort(s) at 203.0.113.5:9001.\n"
 		failOld  = "Jan 01 01:00:00.000 [warn] Your server (203.0.113.5:9001) has not managed to confirm that its ORPort is reachable.\n"
 		failOld2 = "Jan 01 01:00:00.000 [warn] Your server has not managed to confirm that its ORPort is reachable. Please check your firewalls.\n"
+		failNew6 = "Oct 01 13:00:00.000 [warn] Your server has not managed to confirm reachability for its ORPort(s) at [2001:db8::5]:9001. Relays do not publish descriptors until their ORPort and DirPort are reachable.\n"
+		failBoth = "Oct 01 13:00:00.000 [warn] Your server has not managed to confirm reachability for its ORPort(s) at 203.0.113.5:9001 and [2001:db8::5]:9001. Relays do not publish descriptors until their ORPort and DirPort are reachable.\n"
+		restart  = "Oct 01 13:30:00.000 [notice] Bootstrapped 0% (starting): Starting\n"
 		noise    = "Oct 01 12:00:00.000 [notice] Bootstrapped 100% (done): Done\n"
 	)
 	tests := []struct {
@@ -58,10 +61,16 @@ func TestParseSelfTest(t *testing.T) {
 		{"modern v4", modern4, SelfTest{IPv4: true, Address: "203.0.113.5"}},
 		{"modern v6 only", modern6, SelfTest{IPv6: true}},
 		{"both", modern4 + noise + modern6, SelfTest{IPv4: true, IPv6: true, Address: "203.0.113.5"}},
-		{"new failure", failNew, SelfTest{Failed: true}},
-		{"old failure", failOld2, SelfTest{Failed: true}},
-		{"old failure with address", failOld, SelfTest{Failed: true}},
-		{"v6 ok, v4 failed", modern6 + failNew, SelfTest{IPv6: true, Failed: true}},
+		{"new failure", failNew, SelfTest{Failed: true, FailedFamily: "IPv4"}},
+		{"old failure", failOld2, SelfTest{Failed: true, FailedFamily: "IPv4"}},
+		{"old failure with address", failOld, SelfTest{Failed: true, FailedFamily: "IPv4"}},
+		{"v6 ok, v4 failed", modern6 + failNew, SelfTest{IPv6: true, Failed: true, FailedFamily: "IPv4"}},
+		{"v4 ok, v6 failed", modern4 + failNew6, SelfTest{IPv4: true, Failed: true, FailedFamily: "IPv6", Address: "203.0.113.5"}},
+		{"both failed", modern4 + modern6 + failBoth, SelfTest{Failed: true, Address: "203.0.113.5"}},
+		{"a later failure wins", modern4 + failNew, SelfTest{Failed: true, FailedFamily: "IPv4", Address: "203.0.113.5"}},
+		{"a later success wins", failNew + modern4, SelfTest{IPv4: true, Address: "203.0.113.5"}},
+		{"a success of the other family does not", failNew6 + modern4, SelfTest{IPv4: true, Failed: true, FailedFamily: "IPv6", Address: "203.0.113.5"}},
+		{"IPv6 ORPort removed after it failed", modern4 + failNew6 + restart + modern4, SelfTest{IPv4: true, Address: "203.0.113.5"}},
 		{"no trailing newline", "x Self-testing indicates your ORPort 198.51.100.1:443 is reachable from the outside. Excellent.", SelfTest{IPv4: true, Address: "198.51.100.1"}},
 		{"truncated notice", "Self-testing indicates your ORPort 198.51.100.1:443 is reachable from the outside.", SelfTest{}},
 	}

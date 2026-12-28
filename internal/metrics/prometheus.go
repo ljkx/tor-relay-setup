@@ -28,11 +28,6 @@ func (e *Exposition) Uint(name string, v uint64, labels ...Label) {
 	e.sample(name, strconv.FormatUint(v, 10), labels)
 }
 
-// Float adds a sample with a fractional value.
-func (e *Exposition) Float(name string, v float64, labels ...Label) {
-	e.sample(name, strconv.FormatFloat(v, 'g', -1, 64), labels)
-}
-
 // Bool adds a 0/1 sample.
 func (e *Exposition) Bool(name string, v bool, labels ...Label) {
 	if v {

@@ -21,6 +21,7 @@ import (
 	"github.com/ljkx/tor-relay-setup/internal/host"
 	"github.com/ljkx/tor-relay-setup/internal/plan"
 	"github.com/ljkx/tor-relay-setup/internal/relay"
+	"github.com/ljkx/tor-relay-setup/internal/serve"
 	"github.com/ljkx/tor-relay-setup/internal/system"
 )
 
@@ -181,6 +182,11 @@ func (in *Install) preflightStep() plan.Step {
 					return fmt.Errorf("%s already configures the %s repository; remove it (apt rejects the same repository with two different Signed-By keys)", strings.Join(dup, ", "), repo.Name)
 				}
 			}
+			// Before anything changes; the token does not matter here.
+			old, _ := h.ReadFile(ServeConfigPath)
+			if _, err := checkedServeConfig(old, in.Opt, TokenSHA256("")); err != nil {
+				return err
+			}
 			if in.Opt.Local {
 				in.Tunnel = DetectTunnel(h, in.Facts, in.Getenv)
 			} else if in.LookupHost != nil {
@@ -278,6 +284,9 @@ func (in *Install) repositoryStep() plan.Step {
 					return err
 				}
 				r.Note(plan.Success, repo.Name+" signing key fingerprint verified")
+				if err := in.record(e, false); err != nil {
+					return err
+				}
 				if _, err := e.Host.WriteFile(repo.KeyringPath, keyring, host.FileOptions{Mode: 0o644}); err != nil {
 					return err
 				}
@@ -333,6 +342,9 @@ func (in *Install) packagesStep() plan.Step {
 					in.NewPackages = append(in.NewPackages, p)
 				}
 			}
+			if err := in.record(e, false); err != nil {
+				return err
+			}
 			progress := func(p apt.Progress) {
 				pct := p.Percent * 0.4
 				if p.Phase == "install" {
@@ -383,6 +395,19 @@ func (in *Install) firewallStep() plan.Step {
 	return plan.Step{
 		ID: "firewall", Title: "Allow SSH, HTTP and HTTPS only", Changes: changes, Weight: 2,
 		Run: func(ctx context.Context, e *plan.Env, r plan.Reporter) error {
+			cmds := cmds
+			if fw := in.Facts.Firewall; fw.Kind == system.KindNFTables && len(cmds) > 0 {
+				// nft adds a rule again each time it is asked to.
+				missing := slices.DeleteFunc(publicPorts(), func(p system.Port) bool {
+					return system.NFTRuleExists(ctx, e.Host, p)
+				})
+				cmds = system.FirewallCommandsFor(fw, missing, nil, false, false)
+				for _, p := range publicPorts() {
+					if !system.NFTRulePersistent(e.Host, p) {
+						r.Note(plan.Warn, "A reboot drops this nftables rule; add it to the input chain in "+system.NFTablesConf+": "+system.NFTRule(p))
+					}
+				}
+			}
 			for _, c := range cmds {
 				if _, err := e.Host.Run(ctx, c); err != nil {
 					return err
@@ -569,7 +594,13 @@ func (in *Install) fleetServiceStep() plan.Step {
 			if old != nil && tomlValue(old, "metrics_token_sha256") != TokenSHA256(in.token) && !in.Opt.RotateToken {
 				r.Note(plan.Info, "serve.toml had a different metrics token; it now matches Prometheus's")
 			}
-			ch, err := h.WriteFile(ServeConfigPath, ServeConfig(old, in.Opt, TokenSHA256(in.token)), host.FileOptions{Mode: 0o600, Owner: MonitorUser, Backup: true})
+			data, err := checkedServeConfig(old, in.Opt, TokenSHA256(in.token))
+			if err != nil {
+				return err
+			}
+			// This also gives an unchanged file back to MonitorUser: up to
+			// v3.3.4, fleet serve passwd and token left it to root.
+			ch, err := h.WriteFile(ServeConfigPath, data, host.FileOptions{Mode: 0o600, Owner: MonitorUser, Backup: true})
 			if err != nil {
 				return err
 			}
@@ -595,6 +626,20 @@ func (in *Install) fleetServiceStep() plan.Step {
 	}
 }
 
+// checkedServeConfig is ServeConfig for a file fleet serve can run with:
+// it refuses an operator's serve.toml that the managed keys do not fit into.
+func checkedServeConfig(old []byte, o Options, tokenSHA256 string) ([]byte, error) {
+	data := ServeConfig(old, o, tokenSHA256)
+	c, err := serve.Parse(data)
+	if err != nil {
+		return nil, fmt.Errorf("%s would not be valid with the keys monitor install manages in it (listen, base_path, inventory, metrics_auth, metrics_token_sha256 and trusted_proxies, each on one line); fix it and run monitor install again: %w", ServeConfigPath, err)
+	}
+	if c.TLS() {
+		return nil, fmt.Errorf("%s sets tls_cert or acme_domains, but here fleet serve listens on %s only, where Prometheus and Caddy speak plain HTTP to it: remove the tls_* and acme_* keys and run monitor install again", ServeConfigPath, ServeListen)
+	}
+	return data, nil
+}
+
 // warnUnreadable notes when the inventory may be unreadable for the
 // service user (it is not root and not in the file's group).
 func warnUnreadable(h host.Host, path string, r plan.Reporter) {
@@ -611,7 +656,7 @@ func (in *Install) grafanaStep() plan.Step {
 		Changes: []string{
 			"Back up and replace " + GrafanaINI + " (127.0.0.1:3000, root_url " + in.Opt.URL() + ", hardened; admin user " + in.Opt.AdminUser + ")",
 			"Provision data source " + DatasourceUID + " (" + GrafanaDatasource + ") and the \"Tor relays\" dashboards (" + GrafanaProvider + ", " + GrafanaDashboards + ")",
-			"Generate the Grafana administrator password into " + AdminPasswordPath + " (0600 root) unless it exists, and set it with grafana cli",
+			"Generate the Grafana administrator password unless " + AdminPasswordPath + " exists, set it with grafana cli and store it there (0600 root)",
 			"Enable and (re)start grafana-server",
 		},
 		Run: func(ctx context.Context, e *plan.Env, r plan.Reporter) error {
@@ -657,14 +702,23 @@ func (in *Install) grafanaStep() plan.Step {
 			if err != nil {
 				return err
 			}
-			if created {
-				in.Password = password
-			}
-			if created || !in.ExistingDB {
+			// While no install has finished, a stored password proves nothing:
+			// up to v3.3.4 a run stored it first and could die before Grafana
+			// got it, which left admin's default password in place.
+			finished := in.Previous.Installed() && !in.Previous.Unfinished
+			if created || !in.ExistingDB || !finished {
 				if err := setAdminPassword(ctx, h, password); err != nil {
 					return err
 				}
 				changed = true
+				if created {
+					// Only now, so a run that dies before this makes and sets
+					// a new password next time.
+					if err := storeAdminPassword(h, password); err != nil {
+						return fmt.Errorf("grafana has a new administrator password, but it could not be stored; run monitor install again to replace it: %w", err)
+					}
+					in.Password = password
+				}
 				r.Note(plan.Success, "Administrator "+in.Opt.AdminUser+" has the password in "+AdminPasswordPath)
 			}
 			if in.ExistingDB && created {
@@ -686,7 +740,8 @@ func (in *Install) grafanaStep() plan.Step {
 	}
 }
 
-// adminPassword reads the stored administrator password, or creates it.
+// adminPassword reads the stored administrator password, or makes a new
+// one, which the caller stores once Grafana has it.
 func adminPassword(h host.Host) (password string, created bool, err error) {
 	if data, err := h.ReadFile(AdminPasswordPath); err == nil {
 		if p := strings.TrimSpace(string(data)); len(p) >= 16 {
@@ -695,14 +750,15 @@ func adminPassword(h host.Host) (password string, created bool, err error) {
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return "", false, err
 	}
+	return NewPassword(), true, nil
+}
+
+func storeAdminPassword(h host.Host, password string) error {
 	if err := h.MkdirAll(ConfigDir, 0o755, ""); err != nil {
-		return "", false, err
+		return err
 	}
-	p := NewPassword()
-	if _, err := h.WriteFile(AdminPasswordPath, []byte(p+"\n"), host.FileOptions{Mode: 0o600}); err != nil {
-		return "", false, err
-	}
-	return p, true, nil
+	_, err := h.WriteFile(AdminPasswordPath, []byte(password+"\n"), host.FileOptions{Mode: 0o600})
+	return err
 }
 
 // setAdminPassword runs grafana cli as the grafana user (so its database
@@ -748,7 +804,10 @@ func (in *Install) caddyStep() plan.Step {
 			if _, err := h.Run(ctx, host.Command{Name: "systemctl", Args: []string{"enable", "caddy"}, Mutates: true}); err != nil {
 				return err
 			}
-			if !ch.Unchanged {
+			// Also start it when it is stopped: after monitor uninstall, or
+			// when it could not start last time (port 80 or 443 was taken).
+			_, stopped := h.Run(ctx, host.Command{Name: "systemctl", Args: []string{"is-active", "--quiet", "caddy"}})
+			if !ch.Unchanged || stopped != nil {
 				if _, err := h.Run(ctx, host.Command{Name: "systemctl", Args: []string{"reload-or-restart", "caddy"}, Mutates: true}); err != nil {
 					return err
 				}
@@ -788,16 +847,21 @@ type State struct {
 	InstalledAt time.Time `json:"installed_at"`
 	// Mode is ModeLocal or ModePublic; states written before local mode
 	// existed have none and are public.
-	Mode        string   `json:"mode,omitempty"`
-	Domain      string   `json:"domain"`
-	AdminUser   string   `json:"admin_user"`
+	Mode      string `json:"mode,omitempty"`
+	Domain    string `json:"domain"`
+	Email     string `json:"email,omitempty"` // not recorded up to v3.3.4
+	AdminUser string `json:"admin_user"`
+	// FleetPath is missing in local mode and with --fleet-path off.
 	FleetPath   string   `json:"fleet_path,omitempty"`
 	Inventory   string   `json:"inventory"`
 	NewPackages []string `json:"new_packages,omitempty"`
 	Repos       []string `json:"repos,omitempty"` // sources files this tool wrote
+	// Unfinished marks a first install that has not reached its end yet.
+	Unfinished bool `json:"unfinished,omitempty"`
 }
 
-// Installed reports whether monitor install recorded a setup.
+// Installed reports whether monitor install recorded a setup, finished or
+// not: a run records itself before it adds anything.
 func (s State) Installed() bool { return s.Domain != "" || s.Mode == ModeLocal }
 
 // Local reports whether the recorded setup is in local mode.
@@ -813,33 +877,57 @@ func ReadState(h host.Host) (State, error) {
 	if err != nil {
 		return s, err
 	}
-	return s, json.Unmarshal(data, &s)
+	if err := json.Unmarshal(data, &s); err != nil {
+		return State{}, fmt.Errorf("%s: %w", StatePath, err)
+	}
+	return s, nil
+}
+
+// record writes the state file. It is called with done = false before a run
+// adds repositories or packages, so --purge knows them when the run fails
+// later on, and with done = true at the end. Until then an earlier setup
+// stays recorded as it was, so a mode switch that failed is tried again.
+func (in *Install) record(e *plan.Env, done bool) error {
+	h := e.Host
+	old, err := ReadState(h)
+	if err != nil {
+		return err
+	}
+	s := old
+	if done || !old.Installed() {
+		s = State{
+			Version: in.Opt.Version, InstalledAt: e.Now().UTC(), Mode: in.Opt.Mode(), Domain: in.Opt.Domain, Email: in.Opt.Email,
+			AdminUser: in.Opt.AdminUser, FleetPath: in.Opt.FleetPath, Inventory: in.Opt.Inventory,
+			Unfinished: !done,
+		}
+	}
+	var repos []string
+	for _, repo := range in.Repos() {
+		repos = append(repos, repo.SourcesPath)
+	}
+	// What this tool added at any run stays "ours".
+	s.NewPackages = union(old.NewPackages, in.NewPackages)
+	s.Repos = union(old.Repos, repos)
+	if err := h.MkdirAll(filepath.Dir(StatePath), 0o700, ""); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(s, "", "  ")
+	if err != nil {
+		return err
+	}
+	_, err = h.WriteFile(StatePath, append(data, '\n'), host.FileOptions{Mode: 0o600})
+	return err
+}
+
+func union(a, b []string) []string {
+	return slices.Compact(slices.Sorted(slices.Values(slices.Concat(a, b))))
 }
 
 func (in *Install) stateStep() plan.Step {
 	return plan.Step{
 		ID: "state", Title: "Record the monitoring setup", Weight: 1,
 		Run: func(ctx context.Context, e *plan.Env, r plan.Reporter) error {
-			h := e.Host
-			old, _ := ReadState(h)
-			s := State{
-				Version: in.Opt.Version, InstalledAt: e.Now().UTC(), Mode: in.Opt.Mode(), Domain: in.Opt.Domain,
-				AdminUser: in.Opt.AdminUser, FleetPath: in.Opt.FleetPath, Inventory: in.Opt.Inventory,
-			}
-			// Packages this tool installed at any run stay "ours".
-			s.NewPackages = slices.Compact(slices.Sorted(slices.Values(append(old.NewPackages, in.NewPackages...))))
-			for _, repo := range in.Repos() {
-				s.Repos = append(s.Repos, repo.SourcesPath)
-			}
-			if err := h.MkdirAll(filepath.Dir(StatePath), 0o700, ""); err != nil {
-				return err
-			}
-			data, err := json.MarshalIndent(s, "", "  ")
-			if err != nil {
-				return err
-			}
-			_, err = h.WriteFile(StatePath, append(data, '\n'), host.FileOptions{Mode: 0o600})
-			return err
+			return in.record(e, true)
 		},
 	}
 }

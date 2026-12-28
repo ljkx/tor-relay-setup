@@ -96,6 +96,23 @@ func TestParseConfigErrors(t *testing.T) {
 	}
 }
 
+// The TOML library repeats parts of the value it could not read.
+func TestParseConfigErrorsHideValues(t *testing.T) {
+	for _, tt := range []struct{ name, line, piece, want string }{
+		{"unquoted token", `token = AbCdEfSecret`, "AbCdEf", "expected value but found (hidden) instead"},
+		{"number", `token = 123456789012345678901234`, "1234", "(hidden) is out of range"},
+		{"number with letters", `token = 0123Secret`, "0123", "line 2 (ntfy.token)"},
+		{"escape", `token = "tk\Qsecret"`, `\Q`, "invalid escape in string (hidden)"},
+		{"missing quote", `token = "tk_secret`, "tk_", "strings cannot contain newlines"},
+		{"no value", `token`, "tk_", "expected '.' or '='"}, // punctuation still helps
+	} {
+		_, err := ParseConfig([]byte("[[ntfy]]\n" + tt.line + "\n"))
+		if err == nil || strings.Contains(err.Error(), tt.piece) || !strings.Contains(err.Error(), tt.want) {
+			t.Errorf("%s: err = %v, want %q without %q", tt.name, err, tt.want, tt.piece)
+		}
+	}
+}
+
 func TestSeverityText(t *testing.T) {
 	for _, s := range []Severity{Info, Warning, Critical} {
 		b, _ := s.MarshalText()

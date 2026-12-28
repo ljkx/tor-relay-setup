@@ -34,7 +34,7 @@ A second ruleset protects `v*` tags: once pushed, a release tag cannot be moved 
    - SPDX SBOMs (syft) and `SHA256SUMS`
 4. Signs SLSA build-provenance attestations for every archive and `.deb` with `actions/attest` (Sigstore).
 5. Publishes the GitHub release. Tags with a `-` suffix (for example `v3.0.0-beta.1`) become pre-releases.
-6. When the apt repository is set up (below), builds, signs, and deploys it to GitHub Pages.
+6. When the apt repository is set up (below) and the tag is not a pre-release, builds, signs, and deploys it to GitHub Pages.
 
 The publish job runs in the `release` environment, which only accepts `v*` tags and waits for a maintainer's approval in the run's summary page before anything is published.
 

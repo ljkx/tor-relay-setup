@@ -309,6 +309,31 @@ func TestFleetRollout(t *testing.T) {
 	}
 }
 
+// --only "$RELAY" with RELAY unset must not restart or apply every relay.
+func TestEmptyOnlyIsRefused(t *testing.T) {
+	clearRoot(t)
+	useCacheDir(t)
+	fake := fakeFleet(t)
+	calls := fleetHosts(t, fake, true)
+	inv := writeInventory(t)
+	for _, only := range []string{"", ",", " "} {
+		for _, args := range [][]string{
+			{"fleet", "restart", "--yes"},
+			{"fleet", "status"},
+			{"apply", "--dry-run"},
+			{"apply"},
+		} {
+			args = append(args, "--inventory", inv, "--only", only)
+			if code, _, errOut := runCLI(t, args...); code != 2 || !strings.Contains(errOut, "--only is empty") {
+				t.Errorf("%q: exit %d, stderr %q; want 2", args, code, errOut)
+			}
+		}
+	}
+	if len(*calls) != 0 || len(fake.Commands) != 0 {
+		t.Errorf("contacted relays: %q", fake.CommandLines())
+	}
+}
+
 func TestFleetDashboardWiring(t *testing.T) {
 	clearRoot(t)
 	cache := useCacheDir(t)

@@ -5,11 +5,11 @@
 #   less install.sh && sudo bash install.sh
 #
 # Downloads the release archive for this CPU, checks it against SHA256SUMS,
-# verifies the build-provenance attestation when the GitHub CLI is present,
+# verifies the build-provenance attestation when the GitHub CLI is logged in,
 # and installs /usr/local/bin/tor-relay-setup. Nothing else is changed.
 #
 # Environment:
-#   TOR_RELAY_SETUP_VERSION  release tag to install (default: newest release)
+#   TOR_RELAY_SETUP_VERSION  release tag to install (default: newest stable release)
 #   PREFIX                   install prefix (default: /usr/local)
 set -Eeuo pipefail
 
@@ -34,10 +34,12 @@ esac
 
 version="${TOR_RELAY_SETUP_VERSION:-}"
 if [[ -z "$version" ]]; then
-  # Newest release, pre-releases included (the /latest endpoint skips them).
-  version=$(curl -fsSL "https://api.github.com/repos/${REPO}/releases?per_page=1" \
-    | sed -n 's/^ *"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1)
-  [[ -n "$version" ]] || die "could not find a release of ${REPO}"
+  # Newest stable release, from where github.com/.../releases/latest redirects
+  # to (.../releases/tag/v1.2.3). The API would answer too, but it allows only
+  # 60 requests per hour and IP address, which shared servers use up.
+  latest=$(curl -fsSLI --retry 3 -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest") \
+    || die "could not look up the newest release of ${REPO}"
+  version="${latest##*/}"
 fi
 [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || die "unexpected version '${version}'"
 
@@ -60,8 +62,14 @@ sum_line=$(awk -v f="$archive" '$2 == f || $2 == "*" f' "${work}/SHA256SUMS")
 
 if command -v gh > /dev/null 2>&1; then
   say "Verifying build provenance with gh attestation verify"
-  gh attestation verify "${work}/${archive}" --repo "$REPO" > /dev/null \
-    || die "attestation verification failed for ${archive}"
+  status=0
+  gh attestation verify "${work}/${archive}" --repo "$REPO" > /dev/null || status=$?
+  case "$status" in
+    0) ;;
+    # gh's exit code for "log in first"; usual under sudo, where root has no login.
+    4) say "GitHub CLI is not logged in; skipping the attestation check (checksum verified)" ;;
+    *) die "attestation verification failed for ${archive}" ;;
+  esac
 else
   say "GitHub CLI not found; skipping the attestation check (checksum verified)"
 fi

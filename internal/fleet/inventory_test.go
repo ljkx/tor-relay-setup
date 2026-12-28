@@ -261,6 +261,38 @@ func TestOnly(t *testing.T) {
 	}
 }
 
+func TestOnlyRemembersTheFamilyHost(t *testing.T) {
+	inv := entries(
+		[4]string{"relay1", "default", "One", "x"},
+		[4]string{"relay2", "default", "Two", "x"},
+		[4]string{"relay3", "default", "Three", "x"},
+	)
+	inv.Entries[1].Setup.Family.Mode = "generate"
+	inv.Entries[2].Setup.Family.Mode = "generate"
+	only := func(inv Inventory, names ...string) Inventory {
+		t.Helper()
+		got, err := inv.Only(names)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	left := only(inv, "One", "Three")
+	if left.FamilyHost == nil || left.FamilyHost.Address != "relay2" {
+		t.Errorf("FamilyHost = %+v, want relay2, which --only left out", left.FamilyHost)
+	}
+	if again := only(left, "Three"); again.FamilyHost == nil || again.FamilyHost.Address != "relay2" {
+		t.Errorf("a second Only forgot the family host: %+v", again.FamilyHost)
+	}
+	if got := only(inv, "Two", "Three"); got.FamilyHost != nil {
+		t.Errorf("FamilyHost = %+v although it is selected", got.FamilyHost)
+	}
+	inv.Entries[1].Setup.Family.Mode, inv.Entries[2].Setup.Family.Mode = "none", "import"
+	if got := only(inv, "One"); got.FamilyHost != nil {
+		t.Errorf("FamilyHost = %+v in a fleet that generates no key", got.FamilyHost)
+	}
+}
+
 func TestFromHosts(t *testing.T) {
 	dir := writeBase(t, baseConfig)
 	cfg := filepath.Join(dir, "relay.toml")

@@ -68,6 +68,8 @@ func sum(b []byte) string {
 type release struct {
 	mu      sync.Mutex
 	latest  string // body of /api/releases/latest
+	apiCode int    // status of /api/releases/latest when not 0
+	web     string // where /dl/latest (the website) redirects to
 	files   map[string][]byte
 	hits    map[string]int
 	srv     *httptest.Server
@@ -88,10 +90,16 @@ func newRelease(t *testing.T, tag string, archive []byte, sums string) *release 
 	r.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		r.mu.Lock()
 		r.hits[req.URL.Path]++
-		latest := r.latest
+		latest, apiCode, web := r.latest, r.apiCode, r.web
 		data, ok := r.files[req.URL.Path]
 		r.mu.Unlock()
 		switch {
+		case req.URL.Path == "/api/releases/latest" && apiCode != 0:
+			http.Error(w, `{"message":"API rate limit exceeded"}`, apiCode)
+		case req.URL.Path == "/dl/latest" && web != "":
+			http.Redirect(w, req, web, http.StatusFound)
+		case web != "" && req.URL.Path == web:
+			_, _ = io.WriteString(w, "<!DOCTYPE html>")
 		case req.URL.Path == "/api/releases/latest":
 			_, _ = io.WriteString(w, latest)
 		case req.URL.Path == "/api/releases":
@@ -118,6 +126,7 @@ type fakeRun struct {
 	commands []string
 	dpkgOwns bool
 	ghFails  bool
+	ghNoAuth bool
 }
 
 func (f *fakeRun) run(_ context.Context, c host.Command) (host.Result, error) {
@@ -131,6 +140,9 @@ func (f *fakeRun) run(_ context.Context, c host.Command) (host.Result, error) {
 		}
 		return host.Result{ExitCode: 1}, &host.ExitError{Command: c.String(), ExitCode: 1}
 	case "gh":
+		if f.ghNoAuth {
+			return host.Result{ExitCode: 4}, &host.ExitError{Command: c.String(), ExitCode: 4, Output: "To get started with GitHub CLI, please run:  gh auth login"}
+		}
 		if f.ghFails {
 			return host.Result{ExitCode: 1}, &host.ExitError{Command: c.String(), ExitCode: 1, Output: "verification failed"}
 		}
@@ -365,6 +377,20 @@ func TestUpdateAttestation(t *testing.T) {
 	}
 }
 
+// sudo runs gh as root, which usually has no GitHub login: that must not
+// block updates any more than a missing gh does.
+func TestUpdateAttestationLoggedOut(t *testing.T) {
+	f := newFixture(t, nil)
+	f.u.LookPath = func(string) (string, error) { return "/usr/bin/gh", nil }
+	f.run.ghNoAuth = true
+	if err := f.u.Update(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if f.binary(t) != f.newBin || !strings.Contains(f.out.String(), "not logged in") {
+		t.Errorf("not updated, or the skipped check was not reported:\n%s", f.out.String())
+	}
+}
+
 func TestUpdateUnsupportedPlatform(t *testing.T) {
 	f := newFixture(t, nil)
 	f.u.GOARCH = "riscv64"
@@ -400,6 +426,50 @@ func TestLatest(t *testing.T) {
 		if tag, err := f.u.Latest(context.Background()); err == nil {
 			t.Errorf("%s: accepted %q", body, tag)
 		}
+	}
+}
+
+// Servers behind a shared address often find the API's hourly limit used up.
+func TestLatestWithoutTheAPI(t *testing.T) {
+	const page = "/ljkx/tor-relay-setup/releases/tag/"
+	tests := []struct {
+		name, api string // api is the body of a 200 answer; "" is HTTP 403
+		web, want string
+	}{
+		{"rate limited", "", page + "v3.1.0", "v3.1.0"},
+		{"not JSON", "<html>", page + "v3.1.0", "v3.1.0"},
+		{"pre-release page", "", page + "v3.2.0-rc.1", ""},
+		{"no release yet", "", "/ljkx/tor-relay-setup/releases", ""},
+		{"not a release page", "", "/login/v3.1.0", ""},
+		{"not a version", "", page + "latest", ""},
+		{"website down too", "", "", ""},
+		// The API did answer: a refused release is no reason to ask elsewhere.
+		{"pre-release answer", `{"tag_name":"v3.2.0","prerelease":true}`, page + "v3.1.0", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newFixture(t, nil)
+			f.rel.latest, f.rel.web = tt.api, tt.web
+			if tt.api == "" {
+				f.rel.apiCode = http.StatusForbidden
+			}
+			tag, err := f.u.Latest(context.Background())
+			if tag != tt.want || (err == nil) != (tt.want != "") {
+				t.Errorf("Latest = %q, %v; want %q", tag, err, tt.want)
+			}
+		})
+	}
+
+	// The rest of an update is the same: verified, and never a downgrade.
+	f := newFixture(t, nil)
+	f.rel.apiCode, f.rel.web = http.StatusForbidden, page+"v3.1.0"
+	f.u.Current = "v3.2.0"
+	if err := f.u.Update(context.Background()); err != nil || f.binary(t) != oldBin {
+		t.Errorf("downgraded v3.2.0: %v", err)
+	}
+	f.u.Current = "v3.0.0"
+	if err := f.u.Update(context.Background()); err != nil || f.binary(t) != f.newBin {
+		t.Errorf("Update: %v\n%s", err, f.out)
 	}
 }
 

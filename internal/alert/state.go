@@ -18,6 +18,10 @@ import (
 // cache. `tor-relay-setup uninstall` removes the directory.
 const DefaultStatePath = "/var/lib/tor-relay-setup/alert-state.json"
 
+// fallbackPath is where Run keeps the state while path cannot be written: /run
+// is in memory, so a full or read-only disk does not matter there.
+func fallbackPath(path string) string { return "/run/tor-relay-setup/" + filepath.Base(path) }
+
 // stateVersion is bumped when the format changes incompatibly; an older
 // or newer file is ignored (one run without a baseline).
 const stateVersion = 1

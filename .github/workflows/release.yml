@@ -69,8 +69,9 @@ jobs:
     name: Publish apt repository
     needs: release
     # Opt-in: set the repository variable APT_SIGNING_KEY_FINGERPRINT and the
-    # secret APT_SIGNING_KEY (see docs/RELEASE.md). Skipped otherwise.
-    if: vars.APT_SIGNING_KEY_FINGERPRINT != ''
+    # secret APT_SIGNING_KEY (see docs/RELEASE.md). Skipped otherwise, and for
+    # pre-release tags (v3.0.0-beta.1): apt upgrade installs what is in stable.
+    if: vars.APT_SIGNING_KEY_FINGERPRINT != '' && !contains(github.ref_name, '-')
     runs-on: ubuntu-24.04
     environment:
       name: github-pages

@@ -162,7 +162,7 @@ func TestConsoleActionsPerMode(t *testing.T) {
 		return strings.Join(k, "")
 	}
 	c := newConsole()
-	c.report = consoleReport()
+	c.report, c.loaded = consoleReport(), true
 	if got := keysOf(c); got != "rlfekcsopubwnq" {
 		t.Errorf("guard actions = %q", got)
 	}

@@ -15,6 +15,8 @@ import (
 // the Grafana dashboard query must exist in `status --format prometheus`
 // (Report.WritePrometheus plus WriteLoadPrometheus) or in the real tor
 // MetricsPort sample, so a renamed gauge cannot silently break them.
+// TestDocumentedMetricsAreExported in cmd/tor-relay-setup checks the names
+// against what the command really prints.
 
 var (
 	metricName = regexp.MustCompile(`\btor_[a-z0-9_]+\b`)
@@ -111,6 +113,28 @@ func TestPrometheusRulesUseKnownMetrics(t *testing.T) {
 	for _, want := range []string{"TorRelayDown", "TorRelayUnreachable", "TorRelayFamilyKeyMissing", "TorRelayConsensusWeightDropped", "TorRelayOverloaded", "TorOnionskinsDropped"} {
 		if !alerts[want] {
 			t.Errorf("rules lack %s", want)
+		}
+	}
+}
+
+// node_exporter labels the textfile with its full path since 1.3.
+func TestStaleRuleMatchesTheTextfile(t *testing.T) {
+	data, err := os.ReadFile("../../docs/monitoring/prometheus-rules.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`node_textfile_mtime_seconds\{file=~"([^"]+)"\}`).FindSubmatch(data)
+	if m == nil {
+		t.Fatal("no rule matches node_textfile_mtime_seconds by a file pattern")
+	}
+	file := regexp.MustCompile("^(?:" + string(m[1]) + ")$") // anchored, as in PromQL
+	for name, want := range map[string]bool{
+		"/var/lib/prometheus/node-exporter/tor_relay.prom": true,
+		"tor_relay.prom": true,
+		"/var/lib/prometheus/node-exporter/apt.prom": false,
+	} {
+		if file.MatchString(name) != want {
+			t.Errorf("%s matches %s: %v", m[1], name, !want)
 		}
 	}
 }

@@ -71,6 +71,50 @@ tests:
               summary: "A (a.example.net) lost the Guard flag"
               description: "The relay held Guard during the last day. Restarts reset Stable and Guard; lower measured bandwidth costs Fast and Guard."
 
+  # A guard (A) loses the flag and most of its weight, another one (B) drops
+  # out of Tor Metrics. Both turn into role "middle", and the alerts must
+  # still find the series from before. C got new keys: the relay it is now was
+  # never listed, so it did not drop out.
+  - interval: 1m
+    input_series:
+      - series: 'tor_relay_fleet_relay_consensus_weight{host="a.example.net",tor_instance="default",nickname="A",fingerprint="AA",role="guard"}'
+        values: "9000x60"
+      - series: 'tor_relay_fleet_relay_consensus_weight{host="a.example.net",tor_instance="default",nickname="A",fingerprint="AA",role="middle"}'
+        values: "_x61 1000x400"
+      - series: 'tor_relay_fleet_relay_published{host="a.example.net",tor_instance="default",nickname="A",fingerprint="AA",role="guard"}'
+        values: "1x60"
+      - series: 'tor_relay_fleet_relay_published{host="a.example.net",tor_instance="default",nickname="A",fingerprint="AA",role="middle"}'
+        values: "_x61 1x400"
+      - series: 'tor_relay_fleet_relay_published{host="b.example.net",tor_instance="default",nickname="B",fingerprint="BB",role="guard"}'
+        values: "1x60"
+      - series: 'tor_relay_fleet_relay_published{host="b.example.net",tor_instance="default",nickname="B",fingerprint="BB",role="middle"}'
+        values: "_x61 0x400"
+      - series: 'tor_relay_fleet_relay_published{host="c.example.net",tor_instance="default",nickname="C",fingerprint="C1",role="middle"}'
+        values: "1x60"
+      - series: 'tor_relay_fleet_relay_published{host="c.example.net",tor_instance="default",nickname="C",fingerprint="C2",role="middle"}'
+        values: "_x61 0x400"
+    alert_rule_test:
+      - eval_time: 60m
+        alertname: TorFleetRelayDroppedOut
+        exp_alerts: []
+      - eval_time: 250m
+        alertname: TorFleetRelayDroppedOut
+        exp_alerts:
+          - exp_labels: {severity: critical, host: b.example.net, tor_instance: default, nickname: B, fingerprint: BB, role: middle}
+            exp_annotations:
+              summary: "B (b.example.net) dropped out of the consensus"
+              description: "Tor Metrics listed the relay in the last 7 days but no longer does."
+      - eval_time: 60m
+        alertname: TorFleetConsensusWeightDropped
+        exp_alerts: []
+      - eval_time: 430m
+        alertname: TorFleetConsensusWeightDropped
+        exp_alerts:
+          - exp_labels: {severity: warning, host: a.example.net, tor_instance: default, nickname: A, fingerprint: AA, role: middle}
+            exp_annotations:
+              summary: "Consensus weight of A (a.example.net) fell by more than half"
+              description: "Current weight 1000. A restart, a lost flag, lower measured bandwidth, or overload can cause this."
+
   # tor renews an online master key's certificate itself, a day before it
   # expires: no warning days ahead, only an alert when renewal failed.
   - interval: 1m

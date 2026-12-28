@@ -46,9 +46,14 @@ func Gather(ctx context.Context, h host.Host, opt GatherOptions) Input {
 	r := &in.Report
 	if r.Relay.Fingerprint != "" {
 		dctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		d, err := status.Directory(dctx, opt.Onionoo, r.Relay.Fingerprint)
+		var err error
+		if r.Relay.Bridge {
+			// By hashed fingerprint only: a bridge's own never leaves the host.
+			r.BridgeDirectory, err = status.BridgeDirectory(dctx, opt.Onionoo, r.Relay.Fingerprint)
+		} else {
+			r.Directory, err = status.Directory(dctx, opt.Onionoo, r.Relay.Fingerprint)
+		}
 		cancel()
-		r.Directory = d
 		if err != nil {
 			r.DirectoryError = err.Error()
 		}
@@ -95,6 +100,7 @@ func Identify(h host.Host, torrcPath string) Input {
 	}
 	doc := relay.ParseDocument(data)
 	in.Report.Relay.Nickname, _ = doc.Get("Nickname")
+	_, in.Report.Relay.Bridge = doc.BridgeSettings()
 	if fp, err := h.ReadFile(strings.TrimRight(doc.DataDirectory(), "/") + "/fingerprint"); err == nil {
 		if f := strings.Fields(string(fp)); len(f) > 0 {
 			in.Report.Relay.Fingerprint = strings.ToUpper(f[len(f)-1])
@@ -177,6 +183,9 @@ func (r Runner) Run(ctx context.Context, in Input) error {
 	if err != nil {
 		fmt.Fprintln(r.Out, "warning:", err)
 	}
+	if last, err := LoadState(r.Host, fallbackPath(path)); err == nil && last.UpdatedAt.After(prev.UpdatedAt) {
+		prev = last
+	}
 	ev := Evaluate(in, prev.Observed, r.Config)
 	notes, next := Plan(prev, ev, in.Now, r.Config)
 
@@ -186,7 +195,7 @@ func (r Runner) Run(ctx context.Context, in Input) error {
 		if r.DryRun {
 			return nil
 		}
-		return SaveState(r.Host, path, next)
+		return r.save(path, next)
 	}
 	m := r.message(in, notes)
 	if r.DryRun {
@@ -198,15 +207,27 @@ func (r Runner) Run(ctx context.Context, in Input) error {
 	}
 	failed := r.send(ctx, m)
 	if failed == len(r.Notifiers) {
-		next.Active = prev.Active
+		// Nobody heard anything: keep the observations too, or a lost flag
+		// (an event, never in Active) would not be detected again.
+		next.Active, next.Observed = prev.Active, prev.Observed
 	}
-	if err := SaveState(r.Host, path, next); err != nil {
+	if err := r.save(path, next); err != nil {
 		return err
 	}
 	if failed > 0 {
 		return fmt.Errorf("%d of %d notifiers failed", failed, len(r.Notifiers))
 	}
 	return nil
+}
+
+// save writes the state to path or, when that fails, to fallbackPath, so
+// that the next run does not send everything again.
+func (r Runner) save(path string, s State) error {
+	err := SaveState(r.Host, path, s)
+	if err != nil {
+		_ = SaveState(r.Host, fallbackPath(path), s)
+	}
+	return err
 }
 
 // Test sends a test message to every notifier.
@@ -254,6 +275,9 @@ func (r Runner) message(in Input, notes []Notification) Message {
 		Instance:    r.Instance,
 		Time:        in.Now.UTC(),
 		Alerts:      notes,
+	}
+	if in.Report.Relay.Bridge { // a bridge's own never leaves the host
+		m.Fingerprint, _ = onionoo.HashFingerprint(m.Fingerprint)
 	}
 	if m.Relay == "" {
 		m.Relay = m.Nickname

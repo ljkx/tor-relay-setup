@@ -24,9 +24,6 @@ type LoadMetrics struct {
 	MetricsPort bool
 	// Sample is the current MetricsPort scrape, nil when it failed.
 	Sample *metrics.Sample
-	// Overload compares Sample with the previous run's sample (see
-	// metrics.AssessOverload); left out when it had no baseline.
-	Overload *metrics.Overload
 	// Accounting is the AccountingMax assessment (metrics.AssessAccounting);
 	// left out unless accounting is enabled.
 	Accounting *metrics.Accounting
@@ -59,15 +56,6 @@ func WriteLoadPrometheus(w io.Writer, m LoadMetrics) error {
 	}
 	if s := m.Sample; s != nil && s.Load.Seen {
 		writeLoadCounters(x, s.Load)
-	}
-	if o := m.Overload; o != nil && o.Supported && o.Baseline {
-		x.family("overload_signal", "gauge", "1 when the overload signal fired since the previous run; line is the descriptor line it feeds.")
-		for _, sig := range metrics.Signals {
-			x.sample("overload_signal", b2u(o.Fired(sig)), metrics.Label{Name: "signal", Value: string(sig)}, metrics.Label{Name: "line", Value: sig.Line()})
-		}
-		x.gauge("overload_general", "1 when tor would publish overload-general for the window since the previous run (Relay Search marks the relay overloaded).", b2u(o.General()))
-		x.family("overload_window_seconds", "gauge", "Length of the window the overload signals cover.")
-		x.e.Float(metricPrefix+"overload_window_seconds", o.Window().Seconds(), x.inst)
 	}
 	if d := m.Directory; d != nil {
 		now := m.Now

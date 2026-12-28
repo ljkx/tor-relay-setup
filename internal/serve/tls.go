@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"path"
 	"strings"
 	"sync"
@@ -25,10 +26,10 @@ import (
 // the TLS listener itself: Let's Encrypt connects to port 443 of each
 // domain, so listen on :443 (or forward 443 to the listen port). No port
 // 80 handler is needed.
-func TLSConfig(c Config, h host.Host) (*tls.Config, error) {
+func TLSConfig(c Config, h host.Host, log *slog.Logger) (*tls.Config, error) {
 	switch {
 	case c.TLSCert != "":
-		r := &certReloader{h: h, certFile: c.TLSCert, keyFile: c.TLSKey, now: time.Now}
+		r := &certReloader{h: h, certFile: c.TLSCert, keyFile: c.TLSKey, now: time.Now, log: log}
 		if _, err := r.load(); err != nil {
 			return nil, err
 		}
@@ -53,6 +54,7 @@ type certReloader struct {
 	h                 host.Host
 	certFile, keyFile string
 	now               func() time.Time
+	log               *slog.Logger
 
 	mu      sync.Mutex
 	cert    *tls.Certificate
@@ -71,6 +73,9 @@ func (r *certReloader) stampOf() string {
 }
 
 func (r *certReloader) load() (*tls.Certificate, error) {
+	// Before the reads: a renewal that lands between them and a later stamp
+	// would count as loaded, and the old certificate would be served on.
+	stamp := r.stampOf()
 	certPEM, err := r.h.ReadFile(r.certFile)
 	if err != nil {
 		return nil, fmt.Errorf("tls_cert: %w", err)
@@ -84,7 +89,7 @@ func (r *certReloader) load() (*tls.Certificate, error) {
 		return nil, fmt.Errorf("tls_cert/tls_key: %w", err)
 	}
 	r.mu.Lock()
-	r.cert, r.checked, r.stamp = &cert, r.now(), r.stampOf()
+	r.cert, r.checked, r.stamp = &cert, r.now(), stamp
 	r.mu.Unlock()
 	return &cert, nil
 }
@@ -98,9 +103,11 @@ func (r *certReloader) get(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 	stamp := r.stamp
 	r.mu.Unlock()
 	if due && r.stampOf() != stamp {
-		if c, err := r.load(); err == nil {
+		c, err := r.load()
+		if err == nil {
 			return c, nil
 		}
+		r.log.Warn("cannot load the renewed TLS certificate; still serving the old one", "error", err)
 	}
 	return cert, nil
 }

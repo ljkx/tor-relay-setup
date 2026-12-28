@@ -1,0 +1,81 @@
+# Unit tests for prometheus-rules.yml:
+#   promtool test rules docs/monitoring/dev/relay-rules.test.yml
+rule_files:
+  - ../prometheus-rules.yml
+
+evaluation_interval: 1m
+
+tests:
+  # node_exporter names the textfile by its full path.
+  - interval: 1m
+    input_series:
+      - series: 'node_textfile_mtime_seconds{instance="a",file="/var/lib/prometheus/node-exporter/tor_relay.prom"}'
+        values: "0x60"
+      - series: 'node_textfile_mtime_seconds{instance="b",file="/var/lib/prometheus/node-exporter/other.prom"}'
+        values: "0x60"
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: TorRelayStatusStale
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: TorRelayStatusStale
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: a, file: /var/lib/prometheus/node-exporter/tor_relay.prom}
+            exp_annotations:
+              summary: "tor-relay-setup metrics on a are stale"
+              description: "tor_relay.prom was last written 30m 0s ago; check: systemctl status tor-relay-setup-textfile.timer"
+
+  # An IPv6 ORPort that failed, although IPv4 passed.
+  - interval: 1m
+    input_series:
+      - series: 'tor_relay_setup_reachability_failed{instance="a"}'
+        values: "1x60"
+      - series: 'tor_relay_setup_reachable{instance="a",family="ipv4"}'
+        values: "1x60"
+    alert_rule_test:
+      - eval_time: 45m
+        alertname: TorRelayUnreachable
+        exp_alerts:
+          - exp_labels: {severity: critical, instance: a}
+            exp_annotations:
+              summary: "The ORPort of a is not reachable from outside"
+              description: "Tor's self-test failed for IPv4 or IPv6 (sudo tor-relay-setup status says which); the relay will not be published. Check the firewall and provider firewall for inbound TCP to the ORPort."
+
+  # a: 2% of the ntor handshakes dropped, sockets nearly used up. b: 0.1%
+  # dropped and one OOM event. c: nothing but old counts.
+  - interval: 1m
+    input_series:
+      - series: 'tor_relay_setup_overload_onionskins_dropped_total{instance="a",type="ntor"}'
+        values: "0+2x400"
+      - series: 'tor_relay_setup_overload_onionskins_processed_total{instance="a",type="ntor"}'
+        values: "0+98x400"
+      - series: 'tor_relay_setup_overload_sockets_open{instance="a"}'
+        values: "950x400"
+      - series: 'tor_relay_setup_overload_sockets_limit{instance="a"}'
+        values: "1000x400"
+      - series: 'tor_relay_setup_overload_onionskins_dropped_total{instance="b",type="ntor_v3"}'
+        values: "0+1x400"
+      - series: 'tor_relay_setup_overload_onionskins_processed_total{instance="b",type="ntor_v3"}'
+        values: "0+999x400"
+      - series: 'tor_relay_setup_overload_oom_bytes_total{instance="b",subsys="cell"}'
+        values: "0x380 4096x20"
+      - series: 'tor_relay_setup_overload_oom_bytes_total{instance="c",subsys="cell"}'
+        values: "8192x400"
+      - series: 'tor_relay_setup_overload_tcp_exhaustion_total{instance="c"}'
+        values: "7x400"
+    alert_rule_test:
+      - eval_time: 390m
+        alertname: TorRelayOverloadSignal
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: a, signal: onionskins_dropped}
+            exp_annotations:
+              summary: "tor on a reports onionskins_dropped"
+              description: "Run: sudo tor-relay-setup alert run --dry-run for the explanation and remedy."
+          - exp_labels: {severity: warning, instance: a, signal: sockets_exhausted}
+            exp_annotations:
+              summary: "tor on a reports sockets_exhausted"
+              description: "Run: sudo tor-relay-setup alert run --dry-run for the explanation and remedy."
+          - exp_labels: {severity: warning, instance: b, signal: oom}
+            exp_annotations:
+              summary: "tor on b reports oom"
+              description: "Run: sudo tor-relay-setup alert run --dry-run for the explanation and remedy."

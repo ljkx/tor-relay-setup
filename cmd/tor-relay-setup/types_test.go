@@ -11,9 +11,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ljkx/tor-relay-setup/internal/host"
 	"github.com/ljkx/tor-relay-setup/internal/keys"
+	"github.com/ljkx/tor-relay-setup/internal/keys/keystest"
 )
 
 func TestHelpListsProofAndKeys(t *testing.T) {
@@ -160,9 +162,10 @@ func TestKeysOfflineFlow(t *testing.T) {
 
 func TestKeysRenewFrom(t *testing.T) {
 	f := fakeKeyHost(t)
-	cert := f.Files["/var/lib/tor/keys/"+keys.SigningCert]
+	secret, cert, public := keystest.SigningPair(time.Now().Add(30 * 24 * time.Hour))
+	f.Files["/var/lib/tor/keys/"+keys.MasterPublic] = public
 	f.Files["/root/tor-signing/"+keys.SigningCert] = cert
-	f.Files["/root/tor-signing/"+keys.SigningSecret] = append([]byte("== ed25519v1-secret: type4 ==\x00\x00\x00"), bytes.Repeat([]byte{2}, 64)...)
+	f.Files["/root/tor-signing/"+keys.SigningSecret] = secret
 	var out bytes.Buffer
 	if err := keysCmd(f, keysRequest{Action: "renew", From: "/root/tor-signing", Out: &out}); err != nil {
 		t.Fatal(err)
@@ -213,5 +216,29 @@ func TestProofCommand(t *testing.T) {
 	err := proofCmd(f, proofRequest{Check: true, HTTP: client}, &out)
 	if err == nil || !strings.Contains(out.String(), "check: ok, lists every entry") || !strings.Contains(out.String(), "check: FAILED: HTTP 404") {
 		t.Errorf("check: %v\n%s", err, out.String())
+	}
+}
+
+// A check that fetched nothing proved nothing.
+func TestProofCheckWithNothingToCheck(t *testing.T) {
+	const fp = "R1 ABCDEF0123456789ABCDEF0123456789ABCDEF01\n"
+	tests := []struct{ name, torrc, fingerprint, want string }{
+		{"no url", "Nickname R1\nContactInfo \"ops@example.com\"\nORPort 9001\n", fp, "nothing to check for R1"},
+		{"no identity yet", "Nickname R1\nContactInfo \"url:https://example.com\"\nORPort 9001\n", "", "nothing to check for R1"},
+		{"bridge", "Nickname R1\nBridgeRelay 1\nORPort 127.0.0.1:auto\n", fp, "bridges are never listed"},
+	}
+	for _, tt := range tests {
+		f := host.NewFake()
+		f.Files["/etc/tor/torrc"] = []byte(tt.torrc)
+		if tt.fingerprint != "" {
+			f.Files["/var/lib/tor/fingerprint"] = []byte(tt.fingerprint)
+		}
+		var out bytes.Buffer
+		if err := proofCmd(f, proofRequest{Check: true}, &out); err == nil || !strings.Contains(err.Error(), tt.want) {
+			t.Errorf("%s: err = %v, want %q\n%s", tt.name, err, tt.want, out.String())
+		}
+		if err := proofCmd(f, proofRequest{}, &out); err != nil {
+			t.Errorf("%s: without --check: %v", tt.name, err)
+		}
 	}
 }

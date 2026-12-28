@@ -29,8 +29,8 @@ watch_flags = ["Guard", "Stable", "Fast", "HSDir"]
 # Report a newer tor package from apt's package lists (severity info).
 check_updates = false
 
-# Every notifier below receives every message. Configure as many as you like;
-# delete the examples you do not use.
+# Each message goes to every notifier below, once. Configure as many as you
+# like; delete the examples you do not use.
 
 # ntfy (https://ntfy.sh or self-hosted): a push notification per message.
 # Pick a long, unguessable topic name: on ntfy.sh, anyone who knows it can read it.

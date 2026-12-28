@@ -2,7 +2,6 @@ package tui
 
 import (
 	"context"
-	"strings"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/huh/v2"
@@ -18,10 +17,13 @@ import (
 // tor --verify-config before anything is written.
 type exitPolicyView struct {
 	back *console
+	inst relay.Instance // the relay the form was opened for
 	form *huh.Form
 	ans  *answers
+	was  answers // before any change
 	doc  *relay.Document
-	// was is the notice page before the edit; DirPort changes need a restart.
+	// wasNotice is the notice page before the edit; DirPort changes need a
+	// restart.
 	wasNotice string
 }
 
@@ -32,18 +34,18 @@ func newExitPolicyView(a *App, back *console) (screen, tea.Cmd) {
 		return back, toast("Cannot read " + inst.TorrcPath + ": " + err.Error())
 	}
 	doc := relay.ParseDocument(data)
-	policy, custom := doc.ExitPolicySettings()
-	ans := &answers{ExitPolicy: string(policy), ExitCustom: strings.Join(custom, "\n"), ExitNotice: doc.ExitNotice() != ""}
-	if v, _ := doc.Get("IPv6Exit"); strings.TrimSpace(v) == "1" {
-		ans.IPv6Exit = true
+	policy, rules := doc.ExitPolicySettings()
+	ipv6, _ := doc.Get("IPv6Exit")
+	ans := &answers{ExitPolicy: string(policy), ExitNotice: doc.ExitNotice() != "", IPv6Exit: ipv6 == "1"}
+	if policy == relay.PolicyCustom {
+		ans.setExitRules(rules, nil)
+	} else {
+		ans.setExitRules(nil, rules)
 	}
-	if ans.ExitCustom == "" {
-		ans.ExitCustom = strings.Join(relay.WebExitPolicy, "\n")
-	}
-	e := &exitPolicyView{back: back, ans: ans, doc: doc, wasNotice: doc.ExitNotice()}
+	e := &exitPolicyView{back: back, inst: inst, ans: ans, was: *ans, doc: doc, wasNotice: doc.ExitNotice()}
 	e.form = huh.NewForm(
 		huh.NewGroup(
-			huh.NewSelect[string]().Title("Exit policy").Options(exitPolicyOptions()...).Value(&ans.ExitPolicy),
+			huh.NewSelect[string]().Title("Exit policy").Description(ans.extraRulesNote()).Options(exitPolicyOptions()...).Value(&ans.ExitPolicy),
 		),
 		huh.NewGroup(
 			huh.NewText().Title("Rules").
@@ -71,66 +73,79 @@ func (e *exitPolicyView) update(a *App, msg tea.Msg) (screen, tea.Cmd) {
 	case huh.StateAborted:
 		return e.back, nil
 	case huh.StateCompleted:
-		ans := e.ans
-		policy := relay.ExitPolicy(ans.ExitPolicy)
-		var entries []string
-		if policy == relay.PolicyCustom {
-			var err error
-			if entries, err = relay.NormalizePolicy(relay.SplitPolicy(ans.ExitCustom)); err != nil {
-				return e.back, toast("Exit policy: " + err.Error())
-			}
-		}
-		inst := e.back.selected()
-		notice := ""
-		if ans.ExitNotice {
-			notice = inst.ExitNoticePath()
-			if e.wasNotice != "" {
-				notice = e.wasNotice // keep a page the operator moved elsewhere
-			}
-		}
-		doc := e.doc
-		doc.SetExitPolicy(policy, entries, ans.IPv6Exit)
-		doc.SetExitNotice(notice)
-		data := doc.Bytes()
-		// A new or removed DirPort listener needs a restart: tor cannot bind
-		// port 80 again after dropping root.
-		restart := (notice == "") != (e.wasNotice == "")
-		nickname, _ := doc.Get("Nickname")
-		contact, _ := doc.Get("ContactInfo")
-		var firewall []host.Command
-		if fw := a.checks.Facts.Firewall; notice != "" && e.wasNotice == "" && a.checks.FactsReady && fw.Active {
-			firewall = system.FirewallCommandsFor(fw, []system.Port{{Number: relay.ExitNoticePort, Label: "Tor exit notice"}}, a.checks.Facts.SSHPorts, false, false)
-		}
-		return newTask(a, e.back, "Apply exit policy", func(ctx context.Context, h host.Host, out func(string), progress func(float64, string)) (string, error) {
-			if notice != "" {
-				if _, err := h.Stat(notice); err != nil {
-					out("writing " + notice)
-					if _, err := h.WriteFile(notice, relay.RenderExitNotice(nickname, relay.Unquote(contact)), host.FileOptions{Mode: 0o644}); err != nil {
-						return "", err
-					}
-				}
-			}
-			if err := writeTorrc(ctx, h, inst, data, restart, out); err != nil {
-				return "", err
-			}
-			for _, c := range firewall {
-				out(c.String())
-				if _, err := h.Run(ctx, c); err != nil {
-					return "", err
-				}
-			}
-			summary := "Exit policy applied (" + string(policy) + ")."
-			if notice != "" {
-				summary += "\nThe exit notice is " + notice + "; edit it to describe your organisation. Open TCP 80 in your provider's firewall too."
-			}
-			return summary, nil
-		})
+		return e.apply(a)
 	}
 	return e, cmd
 }
 
+// apply writes what changed; an unchanged policy keeps its lines.
+func (e *exitPolicyView) apply(a *App) (screen, tea.Cmd) {
+	ans, inst := e.ans, e.inst
+	policy, entries := ans.exitPolicy()
+	var err error
+	if policy == relay.PolicyCustom {
+		entries, err = relay.NormalizePolicy(entries)
+	} else {
+		entries, err = relay.NormalizeRules(entries)
+	}
+	if err != nil {
+		return e.back, toast("Exit policy: " + err.Error())
+	}
+	notice := ""
+	if ans.ExitNotice {
+		notice = inst.ExitNoticePath()
+		if e.wasNotice != "" {
+			notice = e.wasNotice // keep a page the operator moved elsewhere
+		}
+	}
+	custom := ans.ExitPolicy == string(relay.PolicyCustom) && ans.ExitCustom != e.was.ExitCustom
+	var edits []func(*relay.Document)
+	if ans.ExitPolicy != e.was.ExitPolicy || custom || ans.IPv6Exit != e.was.IPv6Exit {
+		edits = append(edits, func(d *relay.Document) { d.SetExitPolicy(policy, entries, ans.IPv6Exit) })
+	}
+	if notice != e.wasNotice {
+		edits = append(edits, func(d *relay.Document) { d.SetExitNotice(notice) })
+	}
+	if len(edits) == 0 {
+		return e.back, toast("Nothing changed.")
+	}
+	// A new or removed DirPort listener needs a restart: tor cannot bind
+	// port 80 again after dropping root.
+	restart := (notice == "") != (e.wasNotice == "")
+	nickname, _ := e.doc.Get("Nickname")
+	contact, _ := e.doc.Get("ContactInfo")
+	var firewall []host.Command
+	if fw := a.checks.Facts.Firewall; notice != "" && e.wasNotice == "" && a.checks.FactsReady && fw.Active {
+		firewall = system.FirewallCommandsFor(fw, []system.Port{{Number: relay.ExitNoticePort, Label: "Tor exit notice"}}, a.checks.Facts.SSHPorts, false, false)
+	}
+	return newTask(a, e.back, "Apply exit policy"+instanceTitle(inst), func(ctx context.Context, h host.Host, out func(string), progress func(float64, string)) (string, error) {
+		if notice != "" {
+			if _, err := h.Stat(notice); err != nil {
+				out("writing " + notice)
+				if _, err := h.WriteFile(notice, relay.RenderExitNotice(nickname, relay.Unquote(contact)), host.FileOptions{Mode: 0o644}); err != nil {
+					return "", err
+				}
+			}
+		}
+		if err := editTorrc(ctx, h, inst, restart, out, edits...); err != nil {
+			return "", err
+		}
+		for _, c := range firewall {
+			out(c.String())
+			if _, err := h.Run(ctx, c); err != nil {
+				return "", err
+			}
+		}
+		summary := "Exit policy applied (" + string(policy) + ")."
+		if notice != "" {
+			summary += "\nThe exit notice is " + notice + "; edit it to describe your organisation. Open TCP 80 in your provider's firewall too."
+		}
+		return summary, nil
+	})
+}
+
 func (e *exitPolicyView) view(a *App) string {
-	return a.theme.Title.Render(" Exit policy") + a.theme.Subtle.Render(instanceTitle(e.back.selected())+" · verified with tor before anything is written") +
+	return a.theme.Title.Render(" Exit policy") + a.theme.Subtle.Render(instanceTitle(e.inst)+" · verified with tor before anything is written") +
 		"\n\n" + panel(a.theme, "", e.form.View(), clamp(a.contentWidth(), 40, 110), true)
 }
 

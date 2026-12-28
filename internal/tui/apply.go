@@ -49,7 +49,7 @@ type (
 	applyHostMsg  host.Event
 	applyDoneMsg  struct{ err error }
 	reachMsg      struct {
-		st  service.SelfTest
+		st  relay.SelfTest
 		err error
 	}
 	secondMsg time.Time
@@ -76,7 +76,7 @@ type apply struct {
 
 	reaching   bool
 	reachStart time.Time
-	reach      service.SelfTest
+	reach      relay.SelfTest
 	reachDone  bool
 	reachErr   error
 	finger     string
@@ -123,6 +123,15 @@ func (ap *apply) start(a *App) tea.Cmd {
 		events <- applyDoneMsg{err: err}
 	}()
 	return tea.Batch(ap.listen(), everySecond())
+}
+
+// interrupt cancels the running apply; it reports false when it is over.
+func (ap *apply) interrupt() bool {
+	if ap.done || ap.cancel == nil {
+		return false
+	}
+	ap.cancel()
+	return true
 }
 
 func (ap *apply) listen() tea.Cmd {
@@ -340,9 +349,15 @@ func (ap *apply) view(a *App) string {
 	status := t.Subtle.Render(fmt.Sprintf(" %d/%d · %s", doneCount, len(ap.steps), formatDuration(elapsed)))
 	ap.bar.SetWidth(clamp(w-lipgloss.Width(title)-lipgloss.Width(status)-4, 10, 60))
 	b.WriteString(title + status + "  " + ap.bar.ViewAs(ap.overall()) + "\n\n")
+	if ap.done {
+		// First, so that it is on screen however long the list is.
+		b.WriteString(ap.resultCard(a, w) + "\n\n")
+	}
 
+	var steps []string
+	current := 0
 	for _, s := range ap.states {
-		b.WriteString(ap.stepLine(a, s, w) + "\n")
+		steps = append(steps, ap.stepLine(a, s, w))
 		if s.status != stepPending {
 			for _, n := range s.notes {
 				style := t.Subtle
@@ -353,17 +368,24 @@ func (ap *apply) view(a *App) string {
 				case plan.Warn:
 					style, icon = t.WarnText, iconWarn
 				}
-				b.WriteString("     " + style.Render(icon+" "+truncate(n.text, w-8)) + "\n")
+				steps = append(steps, "     "+style.Render(icon+" "+truncate(n.text, w-8)))
 			}
+			current = len(steps)
 		}
 	}
-
-	if ap.done {
-		b.WriteString("\n" + ap.resultCard(a, w))
-	}
+	log := ""
 	if ap.showLog || (ap.done && ap.err != nil) {
-		b.WriteString("\n" + ap.logPanel(a, w))
+		log = "\n" + ap.logPanel(a, w)
 	}
+	if !ap.done {
+		// Keep the running step in view.
+		room := max(a.bodyHeight()-2-lipgloss.Height(log), 3)
+		if over := len(steps) - room; over > 0 {
+			first := clamp(current+1-room, 0, over)
+			steps = steps[first : first+room]
+		}
+	}
+	b.WriteString(strings.Join(steps, "\n") + "\n" + log)
 	return b.String()
 }
 
@@ -434,14 +456,18 @@ func (ap *apply) reachText(a *App) string {
 	switch {
 	case ap.setup.IsWebTunnel():
 		return t.Subtle.Render("WebTunnel runs no self-test: try the bridge line in Tor Browser")
+	case ap.reachDone && ap.reach.Failed:
+		over := ""
+		if ap.reach.FailedFamily != "" {
+			over = " over " + ap.reach.FailedFamily
+		}
+		return t.WarnText.Render(iconWarn + " not confirmed" + over + " — check the provider firewall for TCP " + itoa(ap.setup.Relay.ORPort))
 	case ap.reachDone && ap.reach.IPv4:
 		s := t.GoodText.Render(iconDone + " ORPort reachable from outside")
 		if ap.reach.IPv6 {
 			s += t.GoodText.Render(" (IPv4 + IPv6)")
 		}
 		return s
-	case ap.reachDone && ap.reach.Failed:
-		return t.WarnText.Render(iconWarn + " not confirmed — check the provider firewall for TCP " + itoa(ap.setup.Relay.ORPort))
 	case ap.reachDone:
 		return t.WarnText.Render(iconWarn + " no result yet; the console shows it later")
 	default:

@@ -219,12 +219,11 @@ func TestDashboardsCoverTheContract(t *testing.T) {
 	}
 }
 
-func TestRulesUseTheContract(t *testing.T) {
-	names := contractNames(t)
-	var exprs []string
+// ruleExprs returns the expression of every fleet rule and their number.
+func ruleExprs(t *testing.T) (exprs []string, alerts int) {
+	t.Helper()
 	var cur *strings.Builder
 	indent := 0
-	alerts := 0
 	for line := range strings.Lines(string(monitoring.FleetRules)) {
 		trim := strings.TrimSpace(line)
 		lead := len(line) - len(strings.TrimLeft(line, " "))
@@ -252,6 +251,12 @@ func TestRulesUseTheContract(t *testing.T) {
 	if alerts < 20 || len(exprs) != alerts {
 		t.Fatalf("%d alerts, %d expressions", alerts, len(exprs))
 	}
+	return exprs, alerts
+}
+
+func TestRulesUseTheContract(t *testing.T) {
+	names := contractNames(t)
+	exprs, alerts := ruleExprs(t)
 	for _, e := range exprs {
 		for _, m := range metricNames(e) {
 			if !names[m] && !builtins[m] {
@@ -262,5 +267,25 @@ func TestRulesUseTheContract(t *testing.T) {
 	rules := string(monitoring.FleetRules)
 	if strings.Count(rules, "severity: ") != alerts || strings.Count(rules, "summary: ") != alerts {
 		t.Error("every rule needs a severity label and a summary")
+	}
+}
+
+// The role label follows the Guard flag and the listing in Tor Metrics, so a
+// rule that compares a relay with its own past must not match on all labels.
+// dev/fleet-rules.test.yml proves the behaviour with promtool.
+func TestRulesThatLookBackIgnoreTheRole(t *testing.T) {
+	exprs, _ := ruleExprs(t)
+	n := 0
+	for _, e := range exprs {
+		if !strings.Contains(e, "max_over_time(") {
+			continue
+		}
+		n++
+		if !strings.Contains(e, "on (host, tor_instance") {
+			t.Errorf("compares series with every label, role included:\n%s", e)
+		}
+	}
+	if n < 3 {
+		t.Errorf("only %d rules look back", n)
 	}
 }

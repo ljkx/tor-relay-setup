@@ -71,6 +71,15 @@ type screen interface {
 	keys(a *App) []string
 }
 
+// interruptible is a screen that runs work ctrl+c should cancel.
+type interruptible interface {
+	// interrupt cancels the work; it reports false when none is running.
+	interrupt() bool
+}
+
+// scroller marks screens with a list or viewport of their own.
+type scroller interface{ scrolls() }
+
 // App is the root Bubble Tea model.
 type App struct {
 	opt    Options
@@ -84,6 +93,10 @@ type App struct {
 	done   bool
 	toast  string
 	latest string // a newer release, when the update check found one
+	scroll int    // first visible line of a screen taller than the window
+	// stopping is set by ctrl+c while work runs: the app quits once the work
+	// has stopped.
+	stopping bool
 	// console and fleet, once started, keep receiving their background
 	// updates while another view is on screen.
 	console *console
@@ -127,10 +140,21 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmds = append(cmds, cmd)
 	case tea.KeyPressMsg:
 		if msg.String() == "ctrl+c" {
+			if s, ok := a.screen.(interruptible); ok && !a.stopping && s.interrupt() {
+				a.stopping = true
+				a.toast = "Stopping once the current command is done. Press ctrl+c again to quit now."
+				return a, nil
+			}
 			a.err = ErrAborted
 			return a, tea.Quit
 		}
-		a.toast = ""
+		if a.page(msg.String()) {
+			return a, nil
+		}
+		a.scroll = 0
+		if !a.stopping {
+			a.toast = ""
+		}
 	case quitMsg:
 		a.err, a.done = msg.err, true
 		return a, tea.Quit
@@ -154,9 +178,33 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	}
 	next, cmd := a.screen.update(a, msg)
+	if next != a.screen {
+		a.scroll = 0
+	}
 	a.screen = next
+	switch msg.(type) {
+	case taskDoneMsg, applyDoneMsg:
+		if a.stopping {
+			a.err = ErrAborted
+			return a, tea.Quit
+		}
+	}
 	cmds = append(cmds, cmd)
 	return a, tea.Batch(cmds...)
+}
+
+// page handles pgup and pgdown on a screen that is taller than the window.
+func (a *App) page(key string) bool {
+	if _, own := a.screen.(scroller); own || (key != "pgup" && key != "pgdown") {
+		return false
+	}
+	hidden := max(lipgloss.Height(a.screen.view(a))-a.bodyHeight(), 0)
+	step := a.bodyHeight() - 2
+	if key == "pgup" {
+		step = -step
+	}
+	a.scroll = clamp(min(a.scroll, hidden)+step, 0, hidden)
+	return true
 }
 
 // View draws header, screen, and footer.
@@ -166,21 +214,27 @@ func (a *App) View() tea.View {
 	if s, ok := a.screen.(interface{ headerRight() string }); ok {
 		right = s.headerRight()
 	}
+	badge, news := "", ""
 	if a.opt.DryRun {
-		right = t.Badge.Render("DRY RUN") + "  " + right
+		badge = t.Badge.Render("DRY RUN")
 	}
 	if a.latest != "" {
-		right = t.WarnText.Render("↑ "+a.latest+" available · tor-relay-setup self-update") + "  " + right
+		news = t.WarnText.Render("↑ " + a.latest + " available · tor-relay-setup self-update")
 	}
-	top := header(t, a.width, a.opt.Version, right)
-	body := a.screen.view(a)
-	footer := keyHelp(t, a.screen.keys(a)...)
+	// On a narrow terminal the dry-run badge is the last to go.
+	top := header(t, a.width, a.opt.Version, joinSet("  ", news, badge, right), joinSet("  ", badge, right), badge)
+	bodyHeight := a.bodyHeight()
+	body, keys := a.screen.view(a), a.screen.keys(a)
+	if _, own := a.screen.(scroller); !own {
+		if rows := strings.Split(body, "\n"); len(rows) > bodyHeight {
+			first := clamp(a.scroll, 0, len(rows)-bodyHeight)
+			body = strings.Join(rows[first:first+bodyHeight], "\n")
+			keys = append([]string{"pgup/pgdn", "scroll"}, keys...)
+		}
+	}
+	footer := keyHelp(t, keys...)
 	if a.toast != "" {
 		footer = " " + t.InfoText.Render(a.toast)
-	}
-	bodyHeight := a.height - 3
-	if bodyHeight < 5 {
-		bodyHeight = 5
 	}
 	body = lipgloss.NewStyle().Height(bodyHeight).MaxHeight(bodyHeight).Render(body)
 	v := tea.NewView(strings.Join([]string{top, rule(t, a.width), body, footer}, "\n"))
@@ -188,6 +242,9 @@ func (a *App) View() tea.View {
 	v.WindowTitle = "tor-relay-setup"
 	return v
 }
+
+// bodyHeight is the room between the header and the footer.
+func (a *App) bodyHeight() int { return max(a.height-3, 5) }
 
 // contentWidth is the usable width inside the window margins.
 func (a *App) contentWidth() int { return clamp(a.width-2, 40, 160) }

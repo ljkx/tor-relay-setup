@@ -1,6 +1,15 @@
  ◆ tor-relay-setup vtest                                               old-host
 ────────────────────────────────────────────────────────────────────────────────
 ╭────────────────────────────────────────────────────────────────────────────╮
+│ Actions                                                                    │
+│  r  Refresh            c  ContactInfo proof  b  Back up keys               │
+│  l  Live logs          s  Restart Tor        w  Reconfigure                │
+│  f  Relay family       o  Reload Tor         n  Add a relay                │
+│  e  Edit settings      p  Stop / start Tor   q  Quit                       │
+│  k  Identity keys      u  Update Tor                                       │
+│  Re-check everything now                                                   │
+╰────────────────────────────────────────────────────────────────────────────╯
+╭────────────────────────────────────────────────────────────────────────────╮
 │ Relay                                                                      │
 │ Nickname     GoodRelay                                                     │
 │ Fingerprint  ABCDEF0123456789ABCDEF0123456789ABCDEF01                      │
@@ -43,24 +52,15 @@
 │ Oct 01 09:12:31 Tor[812]: Self-testing indicates your ORPort 203.0.113.5:… │
 │ Oct 01 10:00:00 Tor[812]: Heartbeat: Tor's uptime is 1 day 0:00 hours, wi… │
 ╰────────────────────────────────────────────────────────────────────────────╯
-╭────────────────────────────────────────────────────────────────────────────╮
-│ Actions                                                                    │
-│  r  Refresh                                                                │
-│     Re-check everything now                                                │
-│  l  Live logs                                                              │
-│  f  Relay family                                                           │
-│  e  Edit settings                                                          │
-│  k  Identity keys                                                          │
-│  c  ContactInfo proof                                                      │
-│  s  Restart Tor                                                            │
-│  o  Reload Tor                                                             │
-│  p  Stop / start Tor                                                       │
-│  u  Update Tor                                                             │
-│  b  Back up keys                                                           │
-│  w  Reconfigure                                                            │
-│  n  Add a relay                                                            │
-│  q  Quit                                                                   │
-╰────────────────────────────────────────────────────────────────────────────╯
+
+
+
+
+
+
+
+
+
 
 
 

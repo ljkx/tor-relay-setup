@@ -178,7 +178,10 @@ func (s *Server) securityHeaders(w http.ResponseWriter, r *http.Request) {
 	h := w.Header()
 	h.Set("Content-Security-Policy", contentSecurityPolicy)
 	h.Set("X-Content-Type-Options", "nosniff")
-	h.Set("Referrer-Policy", "no-referrer")
+	// Not no-referrer: with it browsers send "Origin: null" on form posts,
+	// and over plain HTTP that is all the cross-origin check has to go by,
+	// so every login would be refused.
+	h.Set("Referrer-Policy", "same-origin")
 	h.Set("X-Frame-Options", "DENY")
 	h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=(), browsing-topics=()")
 	h.Set("Cross-Origin-Opener-Policy", "same-origin")
@@ -405,9 +408,11 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 }
 
 // metrics is the Prometheus exposition; it needs the bearer token unless
-// metrics_auth = false on a loopback listener.
+// metrics_auth = false on a loopback listener. A request a reverse proxy
+// passed on comes from somewhere else, so it needs the token even then.
 func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
-	open := s.cfg.MetricsOpen() && Loopback(s.cfg.Listen)
+	forwarded := r.Header.Get("X-Forwarded-For") != "" || r.Header.Get("Forwarded") != ""
+	open := s.cfg.MetricsOpen() && Loopback(s.cfg.Listen) && !forwarded
 	if !open && !s.bearer(r) {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="tor-relay-setup"`)
 		plain(w, http.StatusUnauthorized, "unauthorized")

@@ -294,16 +294,18 @@ func (m *Model) writeProbe(e *exposition, base []metrics.Label, r *Relay, p *Rel
 		if withDir.Directory == nil {
 			withDir.Directory = m.DirectoryOf(r)
 		}
-		switch verdict, _ := withDir.ReachabilityVerdict(); verdict {
-		case status.ReachYes:
+		// One failed address family does not say that the other one failed.
+		test := rep.Reachability
+		switch verdict, _ := withDir.ReachabilityVerdict(); {
+		case verdict == status.ReachYes, test.IPv4:
 			e.gauge("relay_reachable", reach, 1, with(base, label("family", "ipv4"))...)
-		case status.ReachNo:
+		case test.Failed && test.FailedFamily != "IPv6":
 			e.gauge("relay_reachable", reach, 0, with(base, label("family", "ipv4"))...)
 		}
 		if rep.Relay.IPv6 {
 			e.gauge("relay_listener", listen, b2f(rep.Listener.IPv6), with(base, label("family", "ipv6"))...)
-			if rep.Reachability.IPv6 {
-				e.gauge("relay_reachable", reach, 1, with(base, label("family", "ipv6"))...)
+			if test.IPv6 || test.Failed && test.FailedFamily != "IPv4" {
+				e.gauge("relay_reachable", reach, b2f(test.IPv6), with(base, label("family", "ipv6"))...)
 			}
 		}
 	}

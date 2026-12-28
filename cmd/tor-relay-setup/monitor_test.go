@@ -2,10 +2,20 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/ljkx/tor-relay-setup/internal/host"
+	"github.com/ljkx/tor-relay-setup/internal/monitor"
+	"github.com/ljkx/tor-relay-setup/internal/plan"
+	"github.com/ljkx/tor-relay-setup/internal/system"
 )
 
 func TestMonitorArgs(t *testing.T) {
@@ -79,6 +89,87 @@ func TestMonitorUsageErrors(t *testing.T) {
 	out.Reset()
 	if code := run([]string{"--help"}, strings.NewReader(""), &out, &out); code != 0 || !strings.Contains(out.String(), "monitor install|status|uninstall") {
 		t.Error("main usage does not mention monitor")
+	}
+}
+
+// monitorOn makes the monitor command see a server whose files are under a
+// temporary directory, with state as what monitor install recorded there.
+// It has no network, so an install stops after the review.
+func monitorOn(t *testing.T, state string) {
+	t.Helper()
+	root := t.TempDir()
+	if state != "" {
+		p := filepath.Join(root, monitor.StatePath)
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(state), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	origHost, origFacts, origEnv := monitorHost, detectFacts, newPlanEnv
+	t.Cleanup(func() { monitorHost, detectFacts, newPlanEnv = origHost, origFacts, origEnv })
+	monitorHost = func() *host.Local { return &host.Local{Root: root} }
+	detectFacts = func(context.Context, host.Host) (system.Facts, error) {
+		return system.Facts{OSID: "debian", VersionID: "13", Codename: "trixie", PrettyName: "Debian 13", Arch: "amd64", Systemd: true}, nil
+	}
+	newPlanEnv = func(h host.Host, f system.Facts) *plan.Env {
+		return &plan.Env{Host: h, Facts: f, HTTP: &http.Client{Transport: offline{}}, Now: time.Now}
+	}
+}
+
+type offline struct{}
+
+func (offline) RoundTrip(*http.Request) (*http.Response, error) { return nil, errors.New("offline") }
+
+// The README's command to rotate the token names only the domain.
+func TestMonitorInstallKeepsRecordedOptions(t *testing.T) {
+	const state = `{"version":"v3.3.4","mode":"public","domain":"g.example.org","admin_user":"boss","inventory":"/srv/fleet.toml"}`
+	for _, tt := range []struct {
+		args       []string
+		want, lack []string
+	}{
+		{[]string{"--domain", "g.example.org", "--rotate-token"},
+			[]string{"inventory /srv/fleet.toml", "admin user boss", "https://g.example.org/ serves Grafana with"}, []string{"fleet UI at"}},
+		{[]string{"--rotate-token"}, []string{"https://g.example.org/ serves Grafana with"}, []string{"fleet UI at"}},
+		{[]string{"--fleet-path", "/fleet", "--admin-user", "chief"},
+			[]string{"fleet UI at /fleet/", "admin user chief", "inventory /srv/fleet.toml"}, nil},
+	} {
+		monitorOn(t, state)
+		var out, errOut bytes.Buffer
+		run(append([]string{"monitor", "install", "--dry-run"}, tt.args...), strings.NewReader(""), &out, &errOut)
+		for _, want := range tt.want {
+			if !strings.Contains(out.String(), want) {
+				t.Errorf("%q: the review lacks %q:\n%s%s", tt.args, want, &out, &errOut)
+			}
+		}
+		for _, bad := range tt.lack {
+			if strings.Contains(out.String(), bad) {
+				t.Errorf("%q: the review has %q:\n%s", tt.args, bad, &out)
+			}
+		}
+	}
+}
+
+func TestMonitorUninstallNeedsARecord(t *testing.T) {
+	for state, want := range map[string]struct {
+		code int
+		msg  string
+	}{
+		"":                             {1, "nothing to uninstall"},
+		`{"domain":"g.exam`:            {1, "read what monitor install recorded"},
+		`{"domain":"g.example.org"}`:   {0, ""},
+		`{"mode":"local","domain":""}`: {0, ""},
+	} {
+		monitorOn(t, state)
+		var out, errOut bytes.Buffer
+		code := run([]string{"monitor", "uninstall", "--purge", "--dry-run"}, strings.NewReader(""), &out, &errOut)
+		if code != want.code || !strings.Contains(errOut.String(), want.msg) {
+			t.Errorf("state %q: exit %d, stderr %q", state, code, &errOut)
+		}
+		if refused := !strings.Contains(out.String(), "disable --now"); refused != (want.code != 0) {
+			t.Errorf("state %q: output\n%s", state, &out)
+		}
 	}
 }
 

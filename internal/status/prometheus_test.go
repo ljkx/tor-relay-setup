@@ -126,6 +126,43 @@ func TestWritePrometheusDirectoryStates(t *testing.T) {
 	}
 }
 
+// Tor Metrics lists bridges separately, by hashed fingerprint.
+func TestWritePrometheusBridge(t *testing.T) {
+	r := promReport()
+	r.Relay.Bridge, r.Relay.Fingerprint = true, strings.Repeat("A", 40)
+	r.Bridge = &Bridge{HashedFingerprint: strings.Repeat("B", 40)}
+	r.BridgeDirectory = &onionoo.Bridge{}
+	got := prom(t, r)
+	for _, want := range []string{
+		"tor_relay_setup_directory_published{tor_instance=\"default\"} 1\n",
+		"tor_relay_setup_directory_running{tor_instance=\"default\"} 0\n",
+		`fingerprint="` + r.Bridge.HashedFingerprint + `"`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("output lacks %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, r.Relay.Fingerprint) {
+		t.Errorf("exports the bridge's own fingerprint:\n%s", got)
+	}
+}
+
+// An IPv6 failure does not make the IPv4 ORPort unreachable.
+func TestWritePrometheusReachablePerFamily(t *testing.T) {
+	r := promReport()
+	r.Reachability.Failed, r.Reachability.FailedFamily = true, "IPv6"
+	got := prom(t, r)
+	for _, want := range []string{
+		`tor_relay_setup_reachable{tor_instance="default",family="ipv4"} 1`,
+		`tor_relay_setup_reachable{tor_instance="default",family="ipv6"} 0`,
+		`tor_relay_setup_reachability_failed{tor_instance="default"} 1`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("output lacks %q:\n%s", want, got)
+		}
+	}
+}
+
 func TestWritePrometheusEscapesLabels(t *testing.T) {
 	r := promReport()
 	r.Relay.Nickname = "a\"b\\c\nd"

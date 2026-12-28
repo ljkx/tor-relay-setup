@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"sync/atomic"
@@ -103,6 +104,34 @@ func TestJournal(t *testing.T) {
 	}
 }
 
+func TestSettling(t *testing.T) {
+	timeout := fmt.Errorf("systemctl: %w", context.DeadlineExceeded)
+	for _, tt := range []struct {
+		name, out string
+		err       error
+		want      bool
+	}{
+		{"starting", "ActiveState=activating\nSubState=start-pre\n", nil, true},
+		{"stopping", "ActiveState=deactivating\nSubState=stop-sigterm\n", nil, true},
+		{"just came up", "ActiveState=active\nSubState=running\n", nil, true},
+		{"crash loop", "ActiveState=activating\nSubState=auto-restart\n", nil, false},
+		{"crash loop, systemd 254+", "ActiveState=activating\nSubState=auto-restart-queued\n", nil, false},
+		{"stopped", "ActiveState=inactive\nSubState=dead\n", nil, false},
+		{"failed", "ActiveState=failed\nSubState=failed\n", nil, false},
+		{"systemd too slow", "", timeout, true},
+		{"no systemctl", "", errors.New("systemctl not found"), false},
+	} {
+		f := host.NewFake()
+		f.Handler = func(host.Command) (host.Result, error) { return host.Result{Output: tt.out}, tt.err }
+		if got := (Tor{Host: f}).Settling(context.Background()); got != tt.want {
+			t.Errorf("%s: Settling = %v, want %v", tt.name, got, tt.want)
+		}
+		if got := f.CommandLines()[0]; got != "systemctl show --property=ActiveState,SubState tor@default" || f.Commands[0].Mutates {
+			t.Errorf("command %q, mutates %v", got, f.Commands[0].Mutates)
+		}
+	}
+}
+
 func TestFollow(t *testing.T) {
 	f := host.NewFake()
 	f.Handler = func(host.Command) (host.Result, error) {
@@ -130,40 +159,6 @@ func TestFollow(t *testing.T) {
 	f.Handler = func(host.Command) (host.Result, error) { return host.Result{}, errors.New("no journalctl") }
 	if err := (Tor{Host: f}).Follow(context.Background(), func(string) {}); err == nil {
 		t.Error("Follow swallowed an error")
-	}
-}
-
-func TestParseSelfTest(t *testing.T) {
-	const (
-		v4       = "Oct 01 12:00:00 relay Tor[1]: Self-testing indicates your ORPort 203.0.113.5:9001 is reachable from the outside. Excellent. Publishing server descriptor."
-		v6       = "Oct 01 12:00:01 relay Tor[1]: Self-testing indicates your ORPort [2001:db8::5]:9001 is reachable from the outside. Excellent."
-		legacy   = "Self-testing indicates your ORPort is reachable from the outside. Excellent. Publishing server descriptor."
-		fail     = "Your server has not managed to confirm reachability for its ORPort(s) at 203.0.113.5:9001. Relays do not publish descriptors until their ORPort and DirPort are reachable."
-		failOld  = "Your server (203.0.113.5:9001) has not managed to confirm that its ORPort is reachable."
-		failOld2 = "Your server has not managed to confirm that its ORPort is reachable. Please check your firewalls."
-	)
-	tests := []struct {
-		name string
-		log  string
-		want SelfTest
-	}{
-		{"empty", "", SelfTest{}},
-		{"ipv4", v4, SelfTest{IPv4: true}},
-		{"ipv6 only", v6, SelfTest{IPv6: true}},
-		{"both", v4 + "\n" + v6, SelfTest{IPv4: true, IPv6: true}},
-		{"legacy counts as ipv4", legacy, SelfTest{IPv4: true}},
-		{"failure", fail, SelfTest{Failed: true}},
-		{"old failure wording", failOld2, SelfTest{Failed: true}},
-		{"old wording with address", failOld, SelfTest{Failed: true}},
-		{"success and failure", v4 + "\n" + fail, SelfTest{IPv4: true, Failed: true}},
-		{"no excellent", "Self-testing indicates your ORPort 1.2.3.4:9001 is reachable from the outside.", SelfTest{}},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := ParseSelfTest(tt.log); got != tt.want {
-				t.Errorf("got %+v, want %+v", got, tt.want)
-			}
-		})
 	}
 }
 

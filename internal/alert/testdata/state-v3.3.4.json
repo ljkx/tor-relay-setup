@@ -1,0 +1,51 @@
+{
+  "version": 1,
+  "updated_at": "2026-10-02T11:55:00Z",
+  "sample": {
+    "at": "2026-10-02T11:55:00Z",
+    "read": 40328276,
+    "written": 2845970,
+    "connections": 206,
+    "load": {
+      "seen": true,
+      "onionskins_processed": {
+        "tap": 0,
+        "fast": 0,
+        "ntor": 0,
+        "ntor_v3": 0
+      },
+      "onionskins_dropped": {
+        "tap": 0,
+        "fast": 0,
+        "ntor": 0,
+        "ntor_v3": 0
+      },
+      "oom_bytes": {
+        "cell": 0,
+        "dns": 0,
+        "geoip": 0,
+        "hsdir": 0
+      },
+      "tcp_exhaustion": 0,
+      "rate_limit_read": 0,
+      "rate_limit_write": 0,
+      "sockets_open": 209,
+      "sockets_limit": 1048544
+    }
+  },
+  "flags": [
+    "Guard",
+    "Stable",
+    "Fast"
+  ],
+  "published": true,
+  "active": {
+    "service-inactive": {
+      "severity": "critical",
+      "title": "tor@default is not running",
+      "body": "The tor service is not active, so the relay is offline. Look at: systemctl status tor@default; journalctl -u tor@default -n 50",
+      "since": "2026-10-02T11:55:00Z",
+      "last_notified": "2026-10-02T11:55:00Z"
+    }
+  }
+}

@@ -5,6 +5,7 @@ package status
 
 import (
 	"context"
+	"errors"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,11 +32,13 @@ type Report struct {
 		Installed bool   `json:"installed"`
 		Version   string `json:"version,omitempty"`
 		Supported bool   `json:"supported"`
+		TimedOut  bool   `json:"timed_out,omitempty"` // no answer in time: Installed is unknown
 	} `json:"tor"`
 
 	Service struct {
-		Unit   string `json:"unit"`
-		Active bool   `json:"active"`
+		Unit     string `json:"unit"`
+		Active   bool   `json:"active"`
+		Settling bool   `json:"settling,omitempty"` // between states: Active is unknown (service.Tor.Settling)
 	} `json:"service"`
 
 	Relay struct {
@@ -59,10 +62,11 @@ type Report struct {
 	} `json:"listener"`
 
 	Reachability struct {
-		IPv4   bool `json:"ipv4"`
-		IPv6   bool `json:"ipv6"`
-		Failed bool `json:"failed"`
-		Seen   bool `json:"seen"` // any self-test notice in the window
+		IPv4         bool   `json:"ipv4"`
+		IPv6         bool   `json:"ipv6"`
+		Failed       bool   `json:"failed"`
+		FailedFamily string `json:"failed_family,omitempty"` // IPv4 or IPv6 when only that one failed
+		Seen         bool   `json:"seen"`                    // any self-test notice in the window
 	} `json:"reachability"`
 
 	Family struct {
@@ -122,21 +126,31 @@ const (
 // relay that has been up for more than the journal window has no recent
 // notice; a relay Tor Metrics reports as running in the consensus is
 // evidently reachable (the directory authorities measured it), so that
-// counts too. Without either, the answer is unknown, not a failure.
+// counts too. Without either, the answer is unknown, not a failure. One
+// failed address family is enough for "no": tor publishes no descriptor
+// until every ORPort in torrc is reachable.
 func (r Report) ReachabilityVerdict() (verdict int, text string) {
 	switch {
+	case r.Reachability.Failed:
+		return ReachNo, "NOT reachable from outside" + r.overFailedFamily()
 	case r.Reachability.IPv4 && r.Reachability.IPv6:
 		return ReachYes, "reachable from outside (IPv4 + IPv6)"
 	case r.Reachability.IPv4:
 		return ReachYes, "reachable from outside"
-	case r.Reachability.Failed:
-		return ReachNo, "NOT reachable from outside"
 	case r.Directory != nil && r.Directory.Running:
 		return ReachYes, "running in the consensus (tor self-tests only at startup)"
 	case r.BridgeDirectory != nil && r.BridgeDirectory.Running:
 		return ReachYes, "running, per the bridge authority (tor self-tests only at startup)"
 	}
 	return ReachUnknown, "not tested in the last 24 h (tor self-tests only at startup)"
+}
+
+// overFailedFamily is " over IPv6" when tor named the family that failed.
+func (r Report) overFailedFamily() string {
+	if r.Reachability.FailedFamily == "" {
+		return ""
+	}
+	return " over " + r.Reachability.FailedFamily
 }
 
 // Collect probes the local relay concurrently.
@@ -180,6 +194,9 @@ func Collect(ctx context.Context, h host.Host, opt Options) Report {
 		defer cancel()
 		res, err := h.Run(pctx, host.Command{Name: "tor", Args: []string{"--version"}})
 		if err != nil {
+			mu.Lock()
+			defer mu.Unlock()
+			r.Tor.TimedOut = errors.Is(err, context.DeadlineExceeded)
 			return
 		}
 		v, err := torproject.ParseTorVersion(res.Output)
@@ -195,8 +212,9 @@ func Collect(ctx context.Context, h host.Host, opt Options) Report {
 		pctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		defer cancel()
 		active := tor.Active(pctx)
+		settling := !active && tor.Settling(pctx)
 		mu.Lock()
-		r.Service.Active = active
+		r.Service.Active, r.Service.Settling = active, settling
 		mu.Unlock()
 	})
 	run(func() {
@@ -211,6 +229,7 @@ func Collect(ctx context.Context, h host.Host, opt Options) Report {
 		mu.Lock()
 		r.RecentLog = recent
 		r.Reachability.IPv4, r.Reachability.IPv6, r.Reachability.Failed = st.IPv4, st.IPv6, st.Failed
+		r.Reachability.FailedFamily = st.FailedFamily
 		r.Reachability.Seen = st.IPv4 || st.IPv6 || st.Failed
 		if st.Address != "" {
 			r.PublicIPv4 = st.Address
@@ -230,8 +249,7 @@ func Collect(ctx context.Context, h host.Host, opt Options) Report {
 				r.Relay.IPv6 = true
 			}
 		}
-		exit, _ := doc.Get("ExitRelay")
-		r.Relay.Exit = strings.TrimSpace(exit) == "1"
+		r.Relay.Exit = doc.ActsAsExit()
 		sandbox, _ := doc.Get("Sandbox")
 		r.Relay.Sandbox = strings.TrimSpace(sandbox) == "1"
 		r.Relay.MetricsPort, _ = doc.Get("MetricsPort")
@@ -330,9 +348,9 @@ func Collect(ctx context.Context, h host.Host, opt Options) Report {
 				r.Family.MissingKeys = append(r.Family.MissingKeys, id)
 			}
 		}
-		if r.Relay.ORPort > 0 {
+		if port := doc.ListenORPort(); port > 0 {
 			run(func() {
-				v4, v6, err := system.Listening(h, r.Relay.ORPort)
+				v4, v6, err := system.Listening(h, port)
 				if err != nil {
 					return
 				}
@@ -365,12 +383,18 @@ func Directory(ctx context.Context, c onionoo.Client, fingerprint string) (*onio
 func warnings(r Report) []string {
 	var w []string
 	switch {
+	case r.Tor.TimedOut:
+		w = append(w, "tor --version did not answer in time")
 	case !r.Tor.Installed:
 		w = append(w, "tor is not installed")
 	case r.Tor.Version != "" && !r.Tor.Supported:
 		w = append(w, "tor "+r.Tor.Version+" is older than "+torproject.MinVersion+" and is rejected by the network")
 	}
-	if r.Relay.Configured && !r.Service.Active {
+	switch {
+	case !r.Relay.Configured || r.Service.Active:
+	case r.Service.Settling:
+		w = append(w, r.Service.Unit+" is starting or stopping, or systemd did not answer in time")
+	default:
 		w = append(w, r.Service.Unit+" is not running")
 	}
 	// A WebTunnel bridge's ORPort is 127.0.0.1:auto: no port to probe.
@@ -378,8 +402,8 @@ func warnings(r Report) []string {
 		w = append(w, "nothing is listening on the ORPort")
 	}
 	w = append(w, BridgeWarnings(r)...)
-	if r.Reachability.Failed && !r.Reachability.IPv4 {
-		w = append(w, "Tor could not confirm the ORPort is reachable from outside")
+	if r.Reachability.Failed {
+		w = append(w, "Tor could not confirm the ORPort is reachable from outside"+r.overFailedFamily())
 	}
 	for _, id := range r.Family.MissingKeys {
 		w = append(w, "no family key installed for FamilyId "+id)

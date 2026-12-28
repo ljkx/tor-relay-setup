@@ -4,7 +4,7 @@
 ╭────────────────────────────────────────────────────────╮ ╭────────────────────────────────────────────────────────╮
 │ Relay                                                  │ │ System                                                 │
 │ Instance     relay2 · tor@relay2                       │ │ Bandwidth    400 Mbit/s, burst 800                     │
-│ Mode         Guard / middle relay                      │ │ Monthly cap  none                                      │
+│ Mode         Guard / middle relay                      │ │ Traffic cap  none                                      │
 │ Nickname     TestRelay2                                │ │ Updates      yes (security + Tor Project)              │
 │ ContactInfo  tor-ops@example.org                       │ │ Firewall     auto                                      │
 │ ORPort       9002 (IPv4) · IPv6 disabled               │ │ MetricsPort  127.0.0.1:9036 (local only)               │

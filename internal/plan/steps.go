@@ -392,22 +392,10 @@ func familyStep(s config.Setup) Step {
 					return err
 				}
 			case "import":
-				path := e.Setup.Family.ImportKey
-				name = strings.TrimSuffix(filepath.Base(path), ".secret_family_key")
-				data, err := os.ReadFile(path)
+				var err error
+				name, secret, id, err = family.Load(e.Setup.Family.ImportKey, e.Setup.Family.FamilyID)
 				if err != nil {
 					return err
-				}
-				if !family.ValidKey(data) {
-					return fmt.Errorf("%s is not a Tor family key (expected 96 bytes starting with %q)", path, family.KeyHeader)
-				}
-				secret = data
-				id = e.Setup.Family.FamilyID
-				if pub, err := os.ReadFile(strings.TrimSuffix(path, ".secret_family_key") + ".public_family_id"); err == nil {
-					id = strings.TrimSpace(string(pub))
-				}
-				if !relay.ValidFamilyID(id) {
-					return errors.New("no FamilyId: copy NAME.public_family_id next to the key, or set family.family_id")
 				}
 			}
 			if err := family.Install(e.Host, dir, name, secret, id, inst.User); err != nil {
@@ -421,6 +409,9 @@ func familyStep(s config.Setup) Step {
 		},
 	}
 }
+
+// exitResolvConf is the resolv.conf of an exit that uses local Unbound.
+const exitResolvConf = "# Managed by tor-relay-setup for Tor exit DNS.\nnameserver 127.0.0.1\n"
 
 func exitDNSStep(s config.Setup) Step {
 	changes := []string{"Enable Unbound and point " + resolvConf + " at 127.0.0.1 (restored automatically if DNS fails)"}
@@ -436,7 +427,10 @@ func exitDNSStep(s config.Setup) Step {
 			h := e.Host
 			if res, err := h.Run(ctx, host.Command{Name: "lsattr", Args: []string{"-d", resolvConf}}); err == nil {
 				if attrs := strings.Fields(res.Output); len(attrs) > 0 && strings.Contains(attrs[0], "i") {
-					return errors.New(resolvConf + " is immutable; unlock it first with: chattr -i " + resolvConf)
+					// The lock may be our own, from applying lock_resolv_conf before.
+					if cur, err := h.ReadFile(resolvConf); err != nil || string(cur) != exitResolvConf {
+						return errors.New(resolvConf + " is immutable; unlock it first with: chattr -i " + resolvConf)
+					}
 				}
 			}
 			if _, err := h.Run(ctx, host.Command{Name: "systemctl", Args: []string{"enable", "--now", "unbound"}, Mutates: true}); err != nil {
@@ -454,13 +448,15 @@ func exitDNSStep(s config.Setup) Step {
 			}
 
 			link, linkErr := h.Readlink(resolvConf)
-			ch, err := h.WriteFile(resolvConf, []byte("# Managed by tor-relay-setup for Tor exit DNS.\nnameserver 127.0.0.1\n"), host.FileOptions{Mode: 0o644, Backup: true})
+			ch, err := h.WriteFile(resolvConf, []byte(exitResolvConf), host.FileOptions{Mode: 0o644, Backup: true})
 			if err != nil {
 				return err
 			}
 			if _, err := h.Run(ctx, host.Command{Name: "getent", Args: []string{"hosts", "deb.torproject.org"}}); err != nil {
 				// Put the previous resolver configuration back before failing.
 				switch {
+				case ch.Unchanged:
+					return errors.New("DNS does not resolve through Unbound; check journalctl -u unbound")
 				case linkErr == nil:
 					_ = h.Symlink(link, resolvConf)
 				case ch.BackupOf != "":
@@ -498,6 +494,22 @@ func unattendedStep(f system.Facts) Step {
 			return err
 		},
 	}
+}
+
+// LostSettings returns the directives of the instance's current torrc that
+// replacing it with next would drop, because setup does not manage them.
+func LostSettings(h host.Host, inst relay.Instance, next []byte) []string {
+	data, err := h.ReadFile(inst.TorrcPath)
+	if err != nil {
+		return nil
+	}
+	lost := relay.ParseDocument(data).LostIn(relay.ParseDocument(next))
+	for i, l := range lost {
+		if len(l) > 80 { // MyFamily can list hundreds of fingerprints
+			lost[i] = strings.ToValidUTF8(l[:80], "") + "…"
+		}
+	}
+	return lost
 }
 
 func torrcStep(s config.Setup) Step {
@@ -549,12 +561,16 @@ func torrcStep(s config.Setup) Step {
 			default:
 				r.Note(Success, "tor --verify-config accepted the new torrc")
 			}
+			lost := LostSettings(e.Host, inst, data)
 			ch, err := e.Host.WriteFile(inst.TorrcPath, data, host.FileOptions{Mode: 0o644, Backup: true})
 			if err != nil {
 				return err
 			}
 			if ch.BackupOf != "" {
 				r.Note(Info, "Previous torrc saved as "+ch.BackupOf)
+			}
+			if len(lost) > 0 {
+				r.Note(Warn, "The new torrc does not have these settings of the previous one; add them again if the relay needs them: "+strings.Join(lost, "; "))
 			}
 			return nil
 		},
@@ -606,9 +622,23 @@ func firewallStep(s config.Setup, f system.Facts, choice firewallChoice) Step {
 		Changes: changes,
 		Weight:  2,
 		Run: func(ctx context.Context, e *Env, r Reporter) error {
+			cmds := cmds
+			if choice.fw.Kind == system.KindNFTables {
+				missing := slices.DeleteFunc(slices.Clone(ports), func(p system.Port) bool {
+					return system.NFTRuleExists(ctx, e.Host, p)
+				})
+				cmds = system.FirewallCommandsFor(choice.fw, missing, nil, false, false)
+			}
 			for _, c := range cmds {
 				if _, err := e.Host.Run(ctx, c); err != nil {
 					return err
+				}
+			}
+			if choice.fw.Kind == system.KindNFTables {
+				for _, p := range ports {
+					if !system.NFTRulePersistent(e.Host, p) {
+						r.Note(Warn, "A reboot drops this nftables rule; add it to the input chain in "+system.NFTablesConf+": "+system.NFTRule(p))
+					}
 				}
 			}
 			r.Note(Info, "Open TCP "+strings.Join(numbers, ", ")+" in your provider's cloud firewall too")
@@ -626,6 +656,9 @@ func serviceStep(s config.Setup) Step {
 		Run: func(ctx context.Context, e *Env, r Reporter) error {
 			unit := e.instance().Unit
 			tor := service.Tor{Host: e.Host, Unit: unit}
+			if err := undoBridgeStep(ctx, e.Host, r, e.Setup); err != nil {
+				return err
+			}
 			if err := tor.Enable(ctx); err != nil {
 				return err
 			}

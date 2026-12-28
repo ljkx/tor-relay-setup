@@ -5,12 +5,14 @@ package service
 
 import (
 	"context"
+	"errors"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/ljkx/tor-relay-setup/internal/host"
+	"github.com/ljkx/tor-relay-setup/internal/relay"
 )
 
 // DefaultUnit is the Debian tor instance unit.
@@ -44,6 +46,22 @@ func (t Tor) systemctl(ctx context.Context, verb string) error {
 func (t Tor) Active(ctx context.Context) bool {
 	_, err := t.Host.Run(ctx, host.Command{Name: "systemctl", Args: []string{"is-active", "--quiet", t.unit()}})
 	return err == nil
+}
+
+// settlingRe matches a unit on its way up or down. "active" is one that came
+// up after Active asked.
+var settlingRe = regexp.MustCompile(`(?m)^ActiveState=(activating|deactivating|active)$`)
+
+// Settling reports whether a unit that is not Active may still be fine:
+// systemd is starting or stopping it, such as during a restart, or did not
+// answer in time. A unit that waits for its automatic restart has crashed,
+// so it does not count (read-only).
+func (t Tor) Settling(ctx context.Context) bool {
+	res, err := t.Host.Run(ctx, host.Command{Name: "systemctl", Args: []string{"show", "--property=ActiveState,SubState", t.unit()}})
+	if err != nil {
+		return errors.Is(err, context.DeadlineExceeded)
+	}
+	return settlingRe.MatchString(res.Output) && !strings.Contains(res.Output, "SubState=auto-restart")
 }
 
 // Enable enables the unit at boot.
@@ -93,39 +111,9 @@ func (t Tor) Follow(ctx context.Context, onLine func(string)) error {
 	return err
 }
 
-// SelfTest is the ORPort reachability verdict found in Tor's log.
-type SelfTest struct {
-	IPv4   bool // an IPv4 (or legacy address-less) success notice was seen
-	IPv6   bool // an IPv6 ([addr]:port) success notice was seen
-	Failed bool // Tor reported it could not confirm reachability
-}
-
-var (
-	// Tor 0.4.5+ names the address; older releases do not.
-	selfTestOK = regexp.MustCompile(`Self-testing indicates your ORPort (\S+ )?is reachable from the outside\. Excellent\.`)
-	// Current wording lives in src/feature/relay/relay_periodic.c; the older
-	// "(addr:port) has not managed to confirm that its ORPort is reachable"
-	// wording is kept for old relays.
-	selfTestFailed = regexp.MustCompile(`Your server (\([^)]*\) )?has not managed to confirm (reachability for its ORPort|that its ORPort is reachable)`)
-)
-
-// ParseSelfTest scans Tor log text for ORPort self-test results.
-func ParseSelfTest(log string) SelfTest {
-	var st SelfTest
-	for _, m := range selfTestOK.FindAllStringSubmatch(log, -1) {
-		if strings.HasPrefix(m[1], "[") {
-			st.IPv6 = true
-		} else {
-			st.IPv4 = true
-		}
-	}
-	st.Failed = selfTestFailed.MatchString(log)
-	return st
-}
-
-// done reports whether st settles WaitReachable: IPv4 success (plus IPv6
+// settled reports whether st ends WaitReachable: IPv4 success (plus IPv6
 // when wanted), or a failure notice.
-func (st SelfTest) done(wantIPv6 bool) bool {
+func settled(st relay.SelfTest, wantIPv6 bool) bool {
 	return (st.IPv4 && (st.IPv6 || !wantIPv6)) || st.Failed
 }
 
@@ -134,7 +122,7 @@ func (st SelfTest) done(wantIPv6 bool) bool {
 // notice appears; both return a nil error and the caller inspects the
 // SelfTest. When ctx ends first it returns the last SelfTest and ctx.Err().
 // A journalctl error is returned immediately. poll defaults to 5s.
-func (t Tor) WaitReachable(ctx context.Context, since time.Time, poll time.Duration, wantIPv6 bool) (SelfTest, error) {
+func (t Tor) WaitReachable(ctx context.Context, since time.Time, poll time.Duration, wantIPv6 bool) (relay.SelfTest, error) {
 	if poll <= 0 {
 		poll = defaultPoll
 	}
@@ -142,7 +130,7 @@ func (t Tor) WaitReachable(ctx context.Context, since time.Time, poll time.Durat
 	ticker := time.NewTicker(poll)
 	defer ticker.Stop()
 
-	var st SelfTest
+	var st relay.SelfTest
 	for {
 		log, err := t.Journal(ctx, sinceArg, 0, "")
 		if err != nil {
@@ -151,8 +139,8 @@ func (t Tor) WaitReachable(ctx context.Context, since time.Time, poll time.Durat
 			}
 			return st, err
 		}
-		st = ParseSelfTest(log)
-		if st.done(wantIPv6) {
+		st = relay.ParseSelfTest(log)
+		if settled(st, wantIPv6) {
 			return st, nil
 		}
 		select {
