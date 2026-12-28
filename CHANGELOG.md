@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented here.
 
-## Unreleased
+## v3.3.5 - 2026-12-28
 
 A full review of the tool: every package was read against the behaviour of tor, apt, ufw, systemd and Prometheus, and each fix below has a regression test.
 
