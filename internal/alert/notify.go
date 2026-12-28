@@ -70,7 +70,7 @@ func (n Ntfy) Send(ctx context.Context, m Message) error {
 	if n.Config.Token != "" {
 		headers["Authorization"] = "Bearer " + n.Config.Token
 	}
-	return post(ctx, n.HTTP, n.Name(), n.Config.URL, "text/plain; charset=utf-8", []byte(m.Text()), headers)
+	return post(ctx, n.HTTP, n.Name(), n.Config.URL, "text/plain; charset=utf-8", []byte(shorten(m.Text(), maxNtfyText)), headers)
 }
 
 // ntfyPriority maps the most severe open alert to ntfy's 1-5 scale.
@@ -117,7 +117,7 @@ func (w Webhook) Send(ctx context.Context, m Message) error {
 	var body []byte
 	var err error
 	if w.Config.Format == "slack" {
-		body, err = json.Marshal(map[string]string{"text": m.Subject() + "\n\n" + m.Text()})
+		body, err = json.Marshal(map[string]string{"text": shorten(m.Subject()+"\n\n"+m.Text(), maxSlackText)})
 	} else {
 		body, err = json.Marshal(m)
 	}
@@ -125,6 +125,23 @@ func (w Webhook) Send(ctx context.Context, m Message) error {
 		return err
 	}
 	return post(ctx, w.HTTP, w.Name(), w.Config.URL, "application/json", body, w.Config.Headers)
+}
+
+// The longest texts, in bytes, that every service takes: Discord (its /slack
+// endpoint) refuses more than 2000 characters, and ntfy turns more than 4096
+// bytes into an attachment, which a server without attachments refuses.
+const (
+	maxSlackText = 2000
+	maxNtfyText  = 4096
+)
+
+// shorten cuts s to at most n bytes. The most severe alerts come first.
+func shorten(s string, n int) string {
+	const more = "\n… (shortened)"
+	if len(s) <= n {
+		return s
+	}
+	return strings.ToValidUTF8(s[:n-len(more)], "") + more
 }
 
 // post sends one request. Errors name the notifier but never the URL or
@@ -144,7 +161,16 @@ func post(ctx context.Context, client *http.Client, name, target, contentType st
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
-	resp, err := client.Do(req)
+	// A 301/302/303 turns the POST into a GET, which a topic or webhook page
+	// answers with 200 although nothing was published. 307/308 keep the POST.
+	c := *client
+	c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if req.Method != http.MethodPost || len(via) >= 5 {
+			return http.ErrUseLastResponse
+		}
+		return nil
+	}
+	resp, err := c.Do(req)
 	if err != nil {
 		var uerr *url.Error
 		if errors.As(err, &uerr) {

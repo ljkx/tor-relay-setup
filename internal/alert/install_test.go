@@ -21,7 +21,8 @@ func TestUnits(t *testing.T) {
 		"Type=oneshot\n",
 		"ExecStart=/usr/local/bin/tor-relay-setup alert run --config /etc/tor-relay-setup/alerts.toml\n",
 		"After=network-online.target\n", "TimeoutStartSec=3min\n", "ProtectSystem=full\n", "ProtectHome=read-only\n",
-		"PrivateTmp=yes\n", "PrivateDevices=yes\n", "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6\n",
+		"PrivateTmp=yes\n", "PrivateDevices=yes\n", "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK\n",
+		"KillMode=process\n", // exim and dma deliver from a background child
 		"SystemCallArchitectures=native\n",
 	} {
 		if !strings.Contains(string(service), want) {

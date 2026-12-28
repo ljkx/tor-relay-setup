@@ -118,7 +118,7 @@ func familyKeyOf(h host.Host, c relay.InstanceConfig) (family.Key, bool) {
 	keys, _ := family.Installed(h, family.KeyDirectory(fkd, kd, c.DataDirectory()))
 	ids := c.Doc.FamilyIDs()
 	for _, k := range keys {
-		if k.ID != "" && slices.Contains(ids, k.ID) {
+		if k.ID != "" && (slices.Contains(ids, k.ID) || slices.Contains(ids, "*")) {
 			return k, true
 		}
 	}

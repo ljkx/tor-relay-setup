@@ -207,7 +207,7 @@ func TestBuildStepOrder(t *testing.T) {
 				f.Firewall = system.Firewall{Kind: system.KindNFTables, Active: true, Detail: system.DetailNFTChainFound}
 			},
 			want:       []string{"preflight", "repository", "update", "packages", "unattended", "torrc", "firewall", "service", "state"},
-			wantChange: []string{"nft add rule inet filter input tcp dport 9001 accept"},
+			wantChange: []string{"nft insert rule inet filter input tcp dport 9001 accept"},
 		},
 		{
 			name: "nftables without an input chain",

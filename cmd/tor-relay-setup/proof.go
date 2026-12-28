@@ -23,7 +23,8 @@ type proofRequest struct {
 }
 
 // proofCmd prints the CIISS proof files to publish for the selected relays,
-// and with --check fetches the published copies over HTTPS.
+// and with --check fetches the published copies over HTTPS. A check that
+// has nothing to fetch for a relay fails: it proves nothing.
 func proofCmd(h host.Host, req proofRequest, out io.Writer) error {
 	configs, _ := relay.DiscoverConfigs(h)
 	var chosen []relay.InstanceConfig
@@ -39,10 +40,14 @@ func proofCmd(h host.Host, req proofRequest, out io.Writer) error {
 	}
 	sites := proof.Sites(proof.Local(h, chosen))
 	if len(sites) == 0 {
+		if req.Check {
+			return errors.New("nothing to check: bridges are never listed in proof files")
+		}
 		fmt.Fprintln(out, "Nothing to prove: bridges are never listed in proof files.")
 		return nil
 	}
 	failed := false
+	var unchecked []string
 	for i, s := range sites {
 		if i > 0 {
 			fmt.Fprintln(out)
@@ -63,6 +68,9 @@ func proofCmd(h host.Host, req proofRequest, out io.Writer) error {
 				results[r.URL] = r
 			}
 			cancel()
+		}
+		if req.Check && len(results) == 0 {
+			unchecked = append(unchecked, s.Relays...)
 		}
 		for _, f := range s.Files {
 			label := "CIISS v3, proof:uri-familyid-ed25519"
@@ -93,6 +101,9 @@ func proofCmd(h host.Host, req proofRequest, out io.Writer) error {
 	}
 	if failed {
 		return errors.New("a published proof file is missing or out of date")
+	}
+	if len(unchecked) > 0 {
+		return fmt.Errorf("nothing to check for %s: a published proof needs a url: field in the ContactInfo and a FamilyId or fingerprint", strings.Join(unchecked, ", "))
 	}
 	return nil
 }

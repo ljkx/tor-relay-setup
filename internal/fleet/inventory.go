@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -44,6 +45,10 @@ type Inventory struct {
 	// MonitorOnly is set for an inventory without config: it lists relays
 	// for fleet, fleet serve and fleet status, but cannot be applied.
 	MonitorOnly bool
+	// FamilyHost is the relay that generates the fleet's family key (the
+	// first with family.mode = "generate") when Only left it out; nil while
+	// it is one of Entries.
+	FamilyHost *Entry
 }
 
 // ErrMonitorOnly is returned when a monitoring-only inventory is applied.
@@ -395,7 +400,8 @@ func (inv Inventory) validate() error {
 
 // Only keeps the entries matching any of the names: an address, its host
 // part, or a nickname (case-insensitive). A name that matches nothing is an
-// error, so a typo never silently runs on nothing.
+// error, so a typo never silently runs on nothing. A family host that is
+// left out is remembered in FamilyHost, so the others still join its family.
 func (inv Inventory) Only(names []string) (Inventory, error) {
 	if len(names) == 0 {
 		return inv, nil
@@ -422,6 +428,10 @@ func (inv Inventory) Only(names []string) (Inventory, error) {
 		if keep[i] {
 			out.Entries = append(out.Entries, e)
 		}
+	}
+	first := slices.IndexFunc(inv.Entries, func(e Entry) bool { return e.Setup.Family.Mode == "generate" })
+	if inv.FamilyHost == nil && first >= 0 && !keep[first] {
+		out.FamilyHost = &inv.Entries[first]
 	}
 	return out, nil
 }

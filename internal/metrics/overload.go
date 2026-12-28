@@ -100,12 +100,6 @@ type Overload struct {
 	Findings  []Finding `json:"findings,omitempty"`
 }
 
-// Fired reports whether sig fired.
-func (o Overload) Fired(sig Signal) bool {
-	_, ok := o.Find(sig)
-	return ok
-}
-
 // Find returns the finding for sig.
 func (o Overload) Find(sig Signal) (Finding, bool) {
 	for _, f := range o.Findings {
@@ -114,25 +108,6 @@ func (o Overload) Find(sig Signal) (Finding, bool) {
 		}
 	}
 	return Finding{}, false
-}
-
-// General reports whether tor would publish overload-general for this
-// window, which makes Relay Search show the relay as overloaded.
-func (o Overload) General() bool {
-	for _, f := range o.Findings {
-		if f.Line == LineGeneral && f.Published {
-			return true
-		}
-	}
-	return false
-}
-
-// Window is the assessed duration, zero without a baseline.
-func (o Overload) Window() time.Duration {
-	if !o.Baseline {
-		return 0
-	}
-	return o.To.Sub(o.From)
 }
 
 // AssessOverload compares two samples of the same relay, normally the one

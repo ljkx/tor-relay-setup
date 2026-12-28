@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -61,6 +62,9 @@ type Result struct {
 type FileOptions struct {
 	Mode  fs.FileMode
 	Owner string // user name; group is the user's primary group. Empty keeps root.
+	// KeepOwner gives the new file the owner and group of the file it
+	// replaces, for edits of a file a service user reads. Owner wins.
+	KeepOwner bool
 	// Backup copies an existing, different file to <path>.bak.<timestamp>
 	// before it is replaced.
 	Backup bool
@@ -163,6 +167,10 @@ func (l *Local) Run(ctx context.Context, c Command) (Result, error) {
 	return l.Stream(ctx, c, nil)
 }
 
+// waitDelay is how long a command's output may stay open after it exited, which
+// a background child of it (a daemon it started) can keep up forever.
+var waitDelay = 5 * time.Second
+
 // Stream executes c, reporting each output line to onLine as it arrives.
 func (l *Local) Stream(ctx context.Context, c Command, onLine func(string)) (Result, error) {
 	l.emit(Event{Kind: EventCommand, Text: c.String()})
@@ -171,7 +179,7 @@ func (l *Local) Stream(ctx context.Context, c Command, onLine func(string)) (Res
 	cmd := exec.CommandContext(ctx, c.Name, c.Args...)
 	cmd.Dir = c.Dir
 	cmd.Env = append(os.Environ(), c.Env...)
-	cmd.WaitDelay = 5 * time.Second
+	cmd.WaitDelay = waitDelay
 	if c.Stdin != nil {
 		cmd.Stdin = bytes.NewReader(c.Stdin)
 	}
@@ -227,12 +235,22 @@ func (l *Local) Stream(ctx context.Context, c Command, onLine func(string)) (Res
 		err = cmd.Wait()
 	}
 	_ = pw.Close()
+	if statusR != nil {
+		// A background child may still hold fd 3; do not wait for it forever.
+		_ = statusR.SetReadDeadline(time.Now().Add(waitDelay))
+	}
 	wg.Wait()
 	if statusR != nil {
 		_ = statusR.Close()
 	}
 
 	res := Result{Output: out.String(), Duration: time.Since(start)}
+	if errors.Is(err, exec.ErrWaitDelay) {
+		err = nil // the command succeeded; a background child kept its output open
+	}
+	if err != nil && ctx.Err() != nil {
+		return res, fmt.Errorf("%s: %w", c.Name, ctx.Err())
+	}
 	if err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
@@ -294,7 +312,7 @@ func (l *Local) WriteFile(p string, data []byte, opt FileOptions) (Change, error
 	switch {
 	case err == nil && bytes.Equal(old, data):
 		ch.Unchanged = true
-		return ch, nil
+		return ch, l.fixMeta(target, opt)
 	case err == nil && opt.Backup:
 		backup, berr := l.backup(p)
 		if berr != nil {
@@ -327,7 +345,12 @@ func (l *Local) WriteFile(p string, data []byte, opt FileOptions) (Change, error
 		_ = tmp.Close()
 		return ch, err
 	}
-	if err := chownFile(tmp, opt.Owner); err != nil {
+	if opt.KeepOwner && opt.Owner == "" && !ch.Created {
+		err = chownLike(tmp, target)
+	} else {
+		err = chownFile(tmp, opt.Owner)
+	}
+	if err != nil {
 		_ = tmp.Close()
 		return ch, err
 	}
@@ -343,6 +366,28 @@ func (l *Local) WriteFile(p string, data []byte, opt FileOptions) (Change, error
 	}
 	l.emit(Event{Kind: EventFile, Text: describeChange(ch)})
 	return ch, nil
+}
+
+// fixMeta gives a file whose content is already right the requested mode and
+// owner. It never follows a symlink.
+func (l *Local) fixMeta(target string, opt FileOptions) error {
+	if opt.Mode == 0 && opt.Owner == "" {
+		return nil
+	}
+	f, err := os.OpenFile(target, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return nil
+		}
+		return err
+	}
+	defer f.Close()
+	if opt.Mode != 0 {
+		if err := f.Chmod(opt.Mode); err != nil {
+			return err
+		}
+	}
+	return chownFile(f, opt.Owner)
 }
 
 // CopyFile writes the content of src (a real path, not under Root) to dst.
@@ -427,6 +472,23 @@ func chownFile(f *os.File, owner string) error {
 		return err
 	}
 	return f.Chown(uid, gid)
+}
+
+// chownLike gives f the owner and group of the file at p. Only root can
+// always do that; for anyone else it is a best effort.
+func chownLike(f *os.File, p string) error {
+	info, err := os.Stat(p)
+	if err != nil {
+		return err
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return nil
+	}
+	if err := f.Chown(int(st.Uid), int(st.Gid)); err != nil && os.Geteuid() == 0 {
+		return err
+	}
+	return nil
 }
 
 func chownPath(p, owner string) error {

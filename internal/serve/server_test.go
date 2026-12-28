@@ -188,7 +188,7 @@ func TestSecurityHeadersOnEveryResponse(t *testing.T) {
 		for k, want := range map[string]string{
 			"Content-Security-Policy":    contentSecurityPolicy,
 			"X-Content-Type-Options":     "nosniff",
-			"Referrer-Policy":            "no-referrer",
+			"Referrer-Policy":            "same-origin",
 			"X-Frame-Options":            "DENY",
 			"Cross-Origin-Opener-Policy": "same-origin",
 		} {
@@ -359,6 +359,24 @@ func TestPlainHTTPToANamedHostUsesUnprefixedCookies(t *testing.T) {
 	c := cookie(res, "trs-login")
 	if c == nil || c.Secure || !c.HttpOnly || c.SameSite != http.SameSiteStrictMode {
 		t.Errorf("cookies %v", res.Cookies())
+	}
+
+	// Logging in works there too. A browser sends no Sec-Fetch-Site over
+	// plain HTTP, and "Origin: null" from a page with no-referrer.
+	origin := "http://fleet.internal:9850"
+	if res.Header.Get("Referrer-Policy") == "no-referrer" {
+		origin = "null"
+	}
+	form := url.Values{"csrf": {csrfField.FindStringSubmatch(res.body)[1]}, "username": {"alice"}, "password": {alicePassword}}
+	r = httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(form.Encode()))
+	r.Host = "fleet.internal:9850"
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	r.Header.Set("Origin", origin)
+	r.AddCookie(c)
+	w = httptest.NewRecorder()
+	h.srv.ServeHTTP(w, r)
+	if res := recorded(w); res.StatusCode != http.StatusSeeOther || cookie(res, "trs") == nil {
+		t.Errorf("login with Origin %q: %d %s", origin, res.StatusCode, res.body)
 	}
 }
 
@@ -534,6 +552,17 @@ func TestMetricsAuth(t *testing.T) {
 	open := newHarness(t, func(c *Config) { off := false; c.MetricsAuth = &off })
 	if res := open.do(req{target: "/metrics"}); res.StatusCode != http.StatusOK {
 		t.Errorf("metrics_auth = false on loopback: %d", res.StatusCode)
+	}
+	// What a reverse proxy passes on does not come from this machine.
+	for name, value := range map[string]string{"X-Forwarded-For": "198.51.100.77", "Forwarded": "for=198.51.100.77"} {
+		hdr := map[string]string{name: value}
+		if res := open.do(req{target: "/metrics", header: hdr}); res.StatusCode != http.StatusUnauthorized {
+			t.Errorf("metrics_auth = false with %s: %d", name, res.StatusCode)
+		}
+		hdr["Authorization"] = "Bearer " + testToken
+		if res := open.do(req{target: "/metrics", header: hdr}); res.StatusCode != http.StatusOK {
+			t.Errorf("token with %s: %d", name, res.StatusCode)
+		}
 	}
 	// metrics_auth = false never opens a non-loopback listener, even if it got past CheckListener.
 	exposed := newHarness(t, func(c *Config) { off := false; c.MetricsAuth, c.Listen = &off, "0.0.0.0:9850" })

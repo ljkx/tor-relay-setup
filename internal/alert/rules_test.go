@@ -1,6 +1,7 @@
 package alert
 
 import (
+	"math"
 	"os"
 	"slices"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"github.com/ljkx/tor-relay-setup/internal/keys"
 	"github.com/ljkx/tor-relay-setup/internal/metrics"
 	"github.com/ljkx/tor-relay-setup/internal/onionoo"
+	"github.com/ljkx/tor-relay-setup/internal/relay"
 	"github.com/ljkx/tor-relay-setup/internal/status"
 )
 
@@ -51,7 +53,7 @@ func healthy(t *testing.T) Input {
 func TestEvaluate(t *testing.T) {
 	gib := uint64(1 << 30)
 	acct := func(used, maxBytes uint64, exhausts time.Time) *metrics.Accounting {
-		return &metrics.Accounting{Enabled: true, Rule: "sum", Max: maxBytes, Used: used, ExhaustsAt: exhausts,
+		return &metrics.Accounting{Enabled: true, Rule: "sum", Max: maxBytes, Used: used, Projected: 3 * used, ExhaustsAt: exhausts,
 			PeriodStart: testNow.Add(-10 * 24 * time.Hour), PeriodEnd: testNow.Add(20 * 24 * time.Hour)}
 	}
 	prevWithFlags := Observed{Published: true, Flags: []string{"Guard", "Stable", "Fast", "HSDir"}}
@@ -87,6 +89,33 @@ func TestEvaluate(t *testing.T) {
 			want: map[string]Severity{"orport-unreachable": Critical}, contains: "inbound TCP 9001",
 		},
 		{
+			name: "self-test failed for IPv6 only", prev: prevWithFlags,
+			edit: func(in *Input) {
+				in.Report.Reachability.Failed, in.Report.Reachability.FailedFamily = true, "IPv6"
+			},
+			want: map[string]Severity{"orport-unreachable": Critical}, contains: "from the internet over IPv6",
+		},
+		{
+			name: "no self-test since tor restarted", prev: prevWithFlags,
+			edit: func(in *Input) {
+				in.Report.Reachability = status.Report{}.Reachability
+				in.Report.Directory, in.Report.DirectoryError = nil, "timeout"
+			},
+			want: map[string]Severity{}, unknown: []string{"orport-unreachable", prefixDirectory},
+		},
+		{
+			name: "tor --version timed out", prev: prevWithFlags,
+			edit: func(in *Input) { in.Report.Tor = status.Report{}.Tor; in.Report.Tor.TimedOut = true },
+			want: map[string]Severity{}, unknown: []string{"tor-missing", "tor-unsupported"},
+		},
+		{
+			name: "bridge not running", prev: prevWithFlags,
+			edit: func(in *Input) {
+				in.Report.Directory, in.Report.BridgeDirectory = nil, &onionoo.Bridge{Flags: prevWithFlags.Flags}
+			},
+			want: map[string]Severity{"directory-not-running": Critical},
+		},
+		{
 			name: "tor too old", prev: prevWithFlags,
 			edit: func(in *Input) { in.Report.Tor.Version, in.Report.Tor.Supported = "0.4.7.16", false },
 			want: map[string]Severity{"tor-unsupported": Critical},
@@ -112,7 +141,7 @@ func TestEvaluate(t *testing.T) {
 		{
 			name: "dropped out of the consensus", prev: prevWithFlags,
 			edit: func(in *Input) { in.Report.Directory = nil },
-			want: map[string]Severity{"directory-missing": Critical},
+			want: map[string]Severity{"directory-missing": Critical}, unknown: []string{"directory-not-running"},
 		},
 		{
 			name: "never published yet is fine", prev: Observed{},
@@ -193,6 +222,7 @@ func TestEvaluate(t *testing.T) {
 			name: "accounting over the threshold", prev: prevWithFlags,
 			edit: func(in *Input) { in.Accounting = acct(95*gib, 100*gib, time.Time{}) },
 			want: map[string]Severity{"accounting-high": Warning}, contains: "95.0 GiB of 100.0 GiB used (95%",
+			unknown: []string{"accounting-runs-out"},
 		},
 		{
 			name: "accounting projected to run out", prev: prevWithFlags,
@@ -202,13 +232,13 @@ func TestEvaluate(t *testing.T) {
 		{
 			name: "accounting exhausted", prev: prevWithFlags,
 			edit: func(in *Input) { in.Accounting = acct(100*gib, 100*gib, testNow) },
-			want: map[string]Severity{"accounting-exhausted": Critical},
+			want: map[string]Severity{"accounting-exhausted": Critical}, unknown: []string{"accounting-high", "accounting-runs-out"},
 		},
 		{
 			name: "accounting threshold is configurable", prev: prevWithFlags,
 			cfg:  func(c *Config) { c.AccountingThreshold = 50 },
 			edit: func(in *Input) { in.Accounting = acct(60*gib, 100*gib, time.Time{}) },
-			want: map[string]Severity{"accounting-high": Warning},
+			want: map[string]Severity{"accounting-high": Warning}, unknown: []string{"accounting-runs-out"},
 		},
 		{
 			name: "accounting unreadable", prev: prevWithFlags,
@@ -344,5 +374,165 @@ func TestEvaluateKeysAndBridge(t *testing.T) {
 	in.Report.Bridge.Listening = true
 	if _, ok := find(Evaluate(in, Observed{}, Config{}), "bridge-transport"); ok {
 		t.Error("a listening bridge needs no alert")
+	}
+}
+
+// follow runs Evaluate and Plan as consecutive runs do and returns what is
+// sent, as "status id".
+type follow struct {
+	cfg Config
+	st  State
+}
+
+func (f *follow) run(in Input) string {
+	var notes []Notification
+	notes, f.st = Plan(f.st, Evaluate(in, f.st.Observed, f.cfg), in.Now, f.cfg)
+	sent := make([]string, len(notes))
+	for i, n := range notes {
+		sent[i] = string(n.Status) + " " + n.ID
+	}
+	return strings.Join(sent, "; ")
+}
+
+// A worse alert replaces a milder one. The milder one is not over then, but
+// it does resolve once the whole situation is.
+func TestReplacedAlertsResolveWhenItIsOver(t *testing.T) {
+	const gib = 1 << 30
+	acct := func(used uint64) func(*Input) {
+		return func(in *Input) {
+			in.Accounting = &metrics.Accounting{Enabled: true, Rule: "sum", Max: 100 * gib, Used: used * gib, Projected: 2 * used * gib,
+				PeriodStart: testNow.Add(-15 * 24 * time.Hour), PeriodEnd: testNow.Add(15 * 24 * time.Hour)}
+			if used > 50 {
+				in.Accounting.ExhaustsAt = testNow.Add(24 * time.Hour)
+			}
+		}
+	}
+	for name, steps := range map[string][]struct {
+		edit func(*Input)
+		want string
+	}{
+		"accounting": {
+			{acct(60), "firing accounting-runs-out"},
+			{acct(91), "firing accounting-high"},
+			{acct(100), "firing accounting-exhausted"},
+			{acct(100), ""},
+			{acct(1), "resolved accounting-exhausted; resolved accounting-high; resolved accounting-runs-out"}, // new period
+		},
+		"directory": {
+			{func(*Input) {}, ""},
+			{func(in *Input) { in.Report.Directory.Running = false }, "firing directory-not-running"},
+			{func(in *Input) { in.Report.Directory = nil }, "firing directory-missing"},
+			{func(*Input) {}, "resolved directory-missing; resolved directory-not-running"},
+		},
+	} {
+		f := follow{cfg: DefaultConfig()}
+		for i, s := range steps {
+			in := healthy(t)
+			in.Now = testNow.Add(time.Duration(i) * 5 * time.Minute)
+			s.edit(&in)
+			if got := f.run(in); got != s.want {
+				t.Errorf("%s, run %d: sent %q, want %q", name, i+1, got, s.want)
+			}
+		}
+	}
+}
+
+// A month of 5-minute runs: a budget that lasts must not raise the alarm, and
+// one that does not must raise it without going back and forth every day.
+func TestAccountingProjectionIsSteady(t *testing.T) {
+	plan, err := relay.Steady(9000, 0, relay.RuleSum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+	end := start.AddDate(0, 1, 0)
+	limit := metrics.AccountingConfig{Max: uint64(plan.UsableGBytes) << 30, Rule: "sum", Start: metrics.AccountingStart{Unit: "month", Day: 1}}
+	even := float64(limit.Max) / 2 / end.Sub(start).Seconds() // bytes per second and direction that last exactly the month
+	toolRate := float64(plan.Bandwidth.RateKBytes) * 1024
+	in := healthy(t)
+	for _, tt := range []struct {
+		name     string
+		rate     float64
+		evenings float64 // how much busier than the mean the evenings are
+		first    float64 // bytes the full token bucket lets through at once
+		min, max int     // alerts
+	}{
+		{"the limit this tool sets, fully used", toolRate, 0, 5 * toolRate, 0, 0},
+		{"exactly the budget", even, 0.35, 0, 0, 0},
+		{"2.5% too much", 1.025 * even, 0.35, 0, 1, 3},
+		{"30% too much", 1.3 * even, 0.35, 0, 1, 1},
+	} {
+		f, alerts, used := follow{cfg: DefaultConfig()}, 0, tt.first
+		for now := start.Add(5 * time.Minute); now.Before(end); now = now.Add(5 * time.Minute) {
+			used += 300 * tt.rate * (1 + tt.evenings*math.Cos((now.Sub(start).Hours()-20)/24*2*math.Pi))
+			a := metrics.AssessAccounting(limit, metrics.AccountingUsage{Read: uint64(used), Written: uint64(used), LastWritten: now}, now)
+			in.Now, in.Accounting = now, &a
+			alerts += strings.Count(f.run(in), "firing accounting-runs-out")
+		}
+		if alerts < tt.min || alerts > tt.max {
+			t.Errorf("%s: %d alerts, want %d to %d", tt.name, alerts, tt.min, tt.max)
+		}
+	}
+}
+
+// Same server, new identity keys: what the old relay had is not lost.
+func TestNewIdentityStartsAfresh(t *testing.T) {
+	f := follow{cfg: DefaultConfig()}
+	in := healthy(t)
+	if got := f.run(in); got != "" {
+		t.Fatalf("healthy: %q", got)
+	}
+	in.Report.Relay.Fingerprint = strings.Repeat("AB", 20)
+	in.Report.Directory = nil
+	if got := f.run(in); got != "" {
+		t.Errorf("not listed yet: %q", got)
+	}
+	in.Report.Directory = &onionoo.Relay{Running: true, Flags: []string{"Running", "Valid"}}
+	if got := f.run(in); got != "" {
+		t.Errorf("just listed: %q", got)
+	}
+	in.Report.Directory = nil
+	if got := f.run(in); got != "firing directory-missing" {
+		t.Errorf("the new relay dropped out: %q", got)
+	}
+}
+
+// tor judges dropped onionskins over 6 hours, not over one run.
+func TestOnionskinDropsAddUpOverSixHours(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		dropped   func(run int) uint64 // of 500 requests per run
+		want      string
+		wantSince int // run that sends it
+	}{
+		{"5% on a quiet relay", func(int) uint64 { return 25 }, "firing overload-onionskins_dropped", 2},
+		{"one drop now and then", func(int) uint64 { return 1 }, "", 0},
+		{"3% once after five calm hours", func(run int) uint64 {
+			if run == 60 {
+				return 15
+			}
+			return 0
+		}, "", 0},
+	} {
+		f := follow{cfg: DefaultConfig()}
+		sample := *realSample(t, testNow)
+		for run := range 70 {
+			in := healthy(t)
+			in.Now = testNow.Add(time.Duration(run) * 5 * time.Minute)
+			if run > 0 {
+				sample.Load.OnionskinsDropped.Ntor += tt.dropped(run)
+				sample.Load.OnionskinsProcessed.Ntor += 500 - tt.dropped(run)
+			}
+			s := sample
+			s.At = in.Now
+			in.Sample = &s
+			want := ""
+			if run == tt.wantSince {
+				want = tt.want
+			}
+			if got := f.run(in); got != want {
+				t.Errorf("%s, run %d: sent %q, want %q", tt.name, run, got, want)
+			}
+		}
 	}
 }

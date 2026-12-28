@@ -67,6 +67,34 @@ func IDFromSecret(data []byte) string {
 	return base64.RawStdEncoding.EncodeToString(new(edwards25519.Point).ScalarBaseMult(s).Bytes())
 }
 
+// Load reads a secret family key file the operator wants to import and
+// returns its name, content and FamilyId. The FamilyId always comes from the
+// key; id (when not empty) and a NAME.public_family_id next to the file must
+// agree with it, because a relay that announces a FamilyId it has no key for
+// is in no family at all.
+func Load(path, id string) (name string, secret []byte, familyID string, err error) {
+	name, ok := strings.CutSuffix(filepath.Base(path), secretSuffix)
+	if !ok {
+		return "", nil, "", fmt.Errorf("%s is not named NAME%s", path, secretSuffix)
+	}
+	if secret, err = os.ReadFile(path); err != nil {
+		return "", nil, "", err
+	}
+	if familyID = IDFromSecret(secret); familyID == "" {
+		return "", nil, "", fmt.Errorf("%s is not a Tor family key (expected %d bytes starting with %q)", path, keySize, KeyHeader)
+	}
+	if id = strings.TrimSpace(id); id != "" && id != familyID {
+		return "", nil, "", fmt.Errorf("%s has FamilyId %s, not %s: this is the key of another family", path, familyID, id)
+	}
+	public := strings.TrimSuffix(path, secretSuffix) + publicSuffix
+	if raw, err := os.ReadFile(public); err == nil {
+		if got := strings.TrimSpace(string(raw)); ValidID(got) && got != familyID {
+			return "", nil, "", fmt.Errorf("%s says %s, but the key's FamilyId is %s: the two files belong to different families", public, got, familyID)
+		}
+	}
+	return name, secret, familyID, nil
+}
+
 // ValidID reports whether id is a FamilyId: 43 unpadded base64 characters.
 func ValidID(id string) bool { return idPattern.MatchString(id) }
 
@@ -233,8 +261,9 @@ func writeID(h host.Host, dir, name, id, owner string) error {
 }
 
 // ShareInstructions explains how to add another relay to the family: copy
-// each key and its public ID to root@target:/root/ with scp, import it there,
-// then delete the copies. target defaults to NEW-RELAY.
+// each key to root@target:/root/ with scp, import it there, then delete the
+// copies. The public ID is derived from the key on import. target defaults
+// to NEW-RELAY.
 func ShareInstructions(keys []Key, target string) string {
 	if target == "" {
 		target = "NEW-RELAY"
@@ -245,10 +274,9 @@ func ShareInstructions(keys []Key, target string) string {
 		b.WriteString("No family key is installed on this relay yet. Generate one first.\n")
 		return b.String()
 	}
-	b.WriteString("1. Copy the secret key and its public ID to the new relay, for example:\n\n")
+	b.WriteString("1. Copy the secret key to the new relay, for example:\n\n")
 	for _, k := range keys {
-		id := strings.TrimSuffix(k.Path, secretSuffix) + publicSuffix
-		fmt.Fprintf(&b, "   scp %s %s %s\n", host.Quote(k.Path), host.Quote(id), host.Quote("root@"+target+":/root/"))
+		fmt.Fprintf(&b, "   scp %s %s\n", host.Quote(k.Path), host.Quote("root@"+target+":/root/"))
 		if k.ID != "" {
 			fmt.Fprintf(&b, "   (FamilyId %s)\n", k.ID)
 		}

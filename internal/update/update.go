@@ -102,7 +102,7 @@ func New(current string, out io.Writer, dryRun bool) *Updater {
 }
 
 // Latest returns the tag of the newest published, non-prerelease release
-// of tor-relay-setup. A nil client uses a default one; the request times
+// of tor-relay-setup. A nil client uses a default one; each request times
 // out after 15 seconds.
 func Latest(ctx context.Context, client *http.Client) (string, error) {
 	u := New("", io.Discard, false)
@@ -115,21 +115,26 @@ func Latest(ctx context.Context, client *http.Client) (string, error) {
 // Latest returns the newest non-prerelease tag from BaseAPI. GitHub's
 // /releases/latest endpoint already skips drafts and pre-releases; a
 // response that is marked as either, or whose tag has a pre-release suffix,
-// is rejected anyway.
+// is rejected anyway. When the API does not answer (it allows 60 requests
+// per hour and IP address, which shared servers use up), the website does.
 func (u *Updater) Latest(ctx context.Context) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, apiTimeout)
-	defer cancel()
-	body, err := u.get(ctx, strings.TrimRight(u.BaseAPI, "/")+"/releases/latest", maxAPIBody, "application/vnd.github+json")
-	if err != nil {
-		return "", fmt.Errorf("look up the latest release: %w", err)
-	}
 	var rel struct {
 		TagName    string `json:"tag_name"`
 		Draft      bool   `json:"draft"`
 		Prerelease bool   `json:"prerelease"`
 	}
-	if err := json.Unmarshal(body, &rel); err != nil {
-		return "", fmt.Errorf("look up the latest release: %w", err)
+	apiCtx, cancel := context.WithTimeout(ctx, apiTimeout)
+	defer cancel()
+	body, err := u.get(apiCtx, strings.TrimRight(u.BaseAPI, "/")+"/releases/latest", maxAPIBody, "application/vnd.github+json")
+	if err == nil {
+		err = json.Unmarshal(body, &rel)
+	}
+	if err != nil {
+		tag, webErr := u.latestFromRedirect(ctx)
+		if webErr != nil {
+			return "", fmt.Errorf("look up the latest release: %w; without the API: %w", err, webErr)
+		}
+		return tag, nil
 	}
 	if rel.Draft || rel.Prerelease {
 		return "", fmt.Errorf("the latest release %q is a draft or pre-release; refusing it", rel.TagName)
@@ -138,6 +143,24 @@ func (u *Updater) Latest(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("unexpected release tag %q", rel.TagName)
 	}
 	return rel.TagName, nil
+}
+
+// latestFromRedirect reads the newest release from where the website's
+// releases/latest redirects to (.../releases/tag/v1.2.3), like install.sh.
+// That is never a draft or pre-release either.
+func (u *Updater) latestFromRedirect(ctx context.Context) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, apiTimeout)
+	defer cancel()
+	resp, err := u.request(ctx, strings.TrimSuffix(strings.TrimRight(u.BaseDownload, "/"), "/download")+"/latest", "")
+	if err != nil {
+		return "", err
+	}
+	_ = resp.Body.Close()
+	dir, tag := path.Split(resp.Request.URL.Path)
+	if !strings.HasSuffix(dir, "/releases/tag/") || !stableTag.MatchString(tag) {
+		return "", fmt.Errorf("unexpected release page %s", resp.Request.URL)
+	}
+	return tag, nil
 }
 
 // CheckResult compares the running version with the latest release.
@@ -355,7 +378,13 @@ func ChecksumFor(sums []byte, name string) (string, error) {
 	return "", fmt.Errorf("%s is not listed in SHA256SUMS", name)
 }
 
-// attest runs `gh attestation verify` when gh is installed.
+// ghAuthExit is gh's exit code for "this command needs you to log in"
+// (gh help exit-codes).
+const ghAuthExit = 4
+
+// attest runs `gh attestation verify` when gh is installed and logged in.
+// Under sudo gh usually is not: root has no GitHub login. That is not a
+// failed verification, so it is treated like a missing gh.
 func (u *Updater) attest(ctx context.Context, archive string) error {
 	if _, err := u.LookPath("gh"); err != nil {
 		fmt.Fprintln(u.Out, "GitHub CLI not found; skipping the attestation check (only the checksum was verified).")
@@ -364,8 +393,13 @@ func (u *Updater) attest(ctx context.Context, archive string) error {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	_, err := u.Run(ctx, host.Command{Name: "gh", Args: []string{"attestation", "verify", archive, "--repo", Repository}})
+	var exit *host.ExitError
+	if errors.As(err, &exit) && exit.ExitCode == ghAuthExit {
+		fmt.Fprintln(u.Out, "GitHub CLI is not logged in (gh auth login); skipping the attestation check (only the checksum was verified).")
+		return nil
+	}
 	if err != nil {
-		return fmt.Errorf("attestation verification failed for %s (gh must be logged in): %w", filepath.Base(archive), err)
+		return fmt.Errorf("attestation verification failed for %s: %w", filepath.Base(archive), err)
 	}
 	fmt.Fprintln(u.Out, "Verified build provenance with gh attestation verify.")
 	return nil

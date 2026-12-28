@@ -473,8 +473,8 @@ func TestFirewallCommandsFor(t *testing.T) {
 		lines = append(lines, c.String())
 	}
 	want := []string{
-		`nft add rule inet filter input tcp dport 9443 accept comment '"Tor relay ORPort 9443"'`,
-		`nft add rule inet filter input tcp dport 8443 accept comment '"Tor bridge obfs4 8443"'`,
+		`nft insert rule inet filter input tcp dport 9443 accept comment '"Tor relay ORPort 9443"'`,
+		`nft insert rule inet filter input tcp dport 8443 accept comment '"Tor bridge obfs4 8443"'`,
 	}
 	if !slices.Equal(lines, want) {
 		t.Errorf("nft commands = %q", lines)

@@ -86,12 +86,27 @@ func DetectFirewall(ctx context.Context, h host.Host) Firewall {
 // nftComment is the comment tagging the installer's nftables rule.
 func nftComment(orPort int) string { return "Tor relay ORPort " + strconv.Itoa(orPort) }
 
+// NFTablesConf is what nftables.service loads at boot on Debian and Ubuntu.
+const NFTablesConf = "/etc/nftables.conf"
+
 // NFTRuleExists reports whether the "inet filter input" chain already holds
-// the installer's ORPort rule, so a rerun does not add a duplicate. It runs
+// the installer's rule for p, so a rerun does not add a duplicate. It runs
 // a read-only command and reports false on any error.
-func NFTRuleExists(ctx context.Context, h host.Host, orPort int) bool {
+func NFTRuleExists(ctx context.Context, h host.Host, p Port) bool {
 	out, err := probe(ctx, h, "nft", "list", "chain", "inet", "filter", "input")
-	return err == nil && strings.Contains(out, `"`+nftComment(orPort)+`"`)
+	return err == nil && strings.Contains(out, `"`+p.comment()+`"`)
+}
+
+// NFTRulePersistent reports whether NFTablesConf mentions the rule for p:
+// `nft insert rule` changes only the running ruleset, which a reboot drops.
+func NFTRulePersistent(h host.Host, p Port) bool {
+	data, err := h.ReadFile(NFTablesConf)
+	return err == nil && strings.Contains(string(data), `"`+p.comment()+`"`)
+}
+
+// NFTRule is the rule that accepts p, as written in a ruleset file.
+func NFTRule(p Port) string {
+	return "tcp dport " + strconv.Itoa(p.Number) + ` accept comment "` + p.comment() + `"`
 }
 
 // FirewallCommands returns the commands that open TCP orPort for fw; the
@@ -102,8 +117,9 @@ func NFTRuleExists(ctx context.Context, h host.Host, orPort int) bool {
 //     the ORPort, then `ufw --force enable` when enableUFW is set. enableUFW
 //     is ignored when ufw is already active.
 //   - firewalld: only when active, a permanent port rule plus a reload.
-//   - nftables: only when the inet filter input chain exists (callers may
-//     skip it when NFTRuleExists reports true).
+//   - nftables: only when the inet filter input chain exists, inserted at
+//     its start so a drop at the end of the chain does not win (callers skip
+//     ports for which NFTRuleExists reports true).
 //   - anything else: no commands.
 //
 // installUFW means the caller installs ufw (via apt) before running these
@@ -178,7 +194,7 @@ func FirewallCommandsFor(fw Firewall, ports []Port, sshPorts []int, enableUFW, i
 	case KindNFTables:
 		if fw.Detail == DetailNFTChainFound {
 			for _, p := range open {
-				add("nft", "add", "rule", "inet", "filter", "input", "tcp", "dport", strconv.Itoa(p.Number),
+				add("nft", "insert", "rule", "inet", "filter", "input", "tcp", "dport", strconv.Itoa(p.Number),
 					"accept", "comment", `"`+p.comment()+`"`)
 			}
 		}

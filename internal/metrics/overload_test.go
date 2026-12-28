@@ -96,22 +96,20 @@ func TestAssessOverload(t *testing.T) {
 	}
 	type want struct {
 		signals   []Signal
-		general   bool
 		published map[Signal]bool
 		summary   string
 	}
 	tests := []struct {
-		name       string
-		prev, cur  Sample
-		want       want
-		baseline   bool
-		restarted  bool
-		supported  bool
-		windowSecs float64
+		name      string
+		prev, cur Sample
+		want      want
+		baseline  bool
+		restarted bool
+		supported bool
 	}{
 		{
 			name: "quiet window", prev: base(), cur: later(func(*Sample) {}),
-			baseline: true, supported: true, windowSecs: 300,
+			baseline: true, supported: true,
 		},
 		{
 			name: "ntor drops above tor's 1% threshold", prev: base(),
@@ -121,8 +119,8 @@ func TestAssessOverload(t *testing.T) {
 				s.Load.OnionskinsDropped.Ntor += 80
 				s.Load.OnionskinsDropped.NtorV3 += 20
 			}),
-			want:     want{signals: []Signal{SignalOnionskinsDropped}, general: true, published: map[Signal]bool{SignalOnionskinsDropped: true}, summary: "100 of 4000 ntor onionskins dropped (2.5%)"},
-			baseline: true, supported: true, windowSecs: 300,
+			want:     want{signals: []Signal{SignalOnionskinsDropped}, published: map[Signal]bool{SignalOnionskinsDropped: true}, summary: "100 of 4000 ntor onionskins dropped (2.5%)"},
+			baseline: true, supported: true,
 		},
 		{
 			name: "a few drops stay below tor's threshold", prev: base(),
@@ -131,7 +129,7 @@ func TestAssessOverload(t *testing.T) {
 				s.Load.OnionskinsDropped.Ntor += 3
 			}),
 			want:     want{signals: []Signal{SignalOnionskinsDropped}, published: map[Signal]bool{SignalOnionskinsDropped: false}, summary: "3 of 5003 ntor onionskins dropped (0.1%)"},
-			baseline: true, supported: true, windowSecs: 300,
+			baseline: true, supported: true,
 		},
 		{
 			name: "drops with too few requests to count", prev: base(),
@@ -140,7 +138,7 @@ func TestAssessOverload(t *testing.T) {
 				s.Load.OnionskinsDropped.NtorV3 += 50
 			}),
 			want:     want{signals: []Signal{SignalOnionskinsDropped}, published: map[Signal]bool{SignalOnionskinsDropped: false}},
-			baseline: true, supported: true, windowSecs: 300,
+			baseline: true, supported: true,
 		},
 		{
 			name: "TAP and fast drops are not part of the signal", prev: base(),
@@ -148,7 +146,7 @@ func TestAssessOverload(t *testing.T) {
 				s.Load.OnionskinsDropped.TAP += 500
 				s.Load.OnionskinsDropped.Fast += 500
 			}),
-			baseline: true, supported: true, windowSecs: 300,
+			baseline: true, supported: true,
 		},
 		{
 			name: "OOM, TCP exhaustion and rate limits", prev: base(),
@@ -160,17 +158,17 @@ func TestAssessOverload(t *testing.T) {
 				s.Load.RateLimitWrite += 2
 			}),
 			want: want{
-				signals: []Signal{SignalOOM, SignalTCPExhaustion, SignalRateLimited}, general: true,
+				signals:   []Signal{SignalOOM, SignalTCPExhaustion, SignalRateLimited},
 				published: map[Signal]bool{SignalOOM: true, SignalTCPExhaustion: true, SignalRateLimited: true},
 				summary:   "the out-of-memory handler freed 3.5 MiB",
 			},
-			baseline: true, supported: true, windowSecs: 300,
+			baseline: true, supported: true,
 		},
 		{
 			name: "rate limits alone are not overload-general", prev: base(),
 			cur:      later(func(s *Sample) { s.Load.RateLimitWrite += 60 }),
 			want:     want{signals: []Signal{SignalRateLimited}, published: map[Signal]bool{SignalRateLimited: true}, summary: "the global bandwidth limit was reached 60 times"},
-			baseline: true, supported: true, windowSecs: 300,
+			baseline: true, supported: true,
 		},
 		{
 			name: "sockets near the limit without a baseline", prev: Sample{},
@@ -185,7 +183,7 @@ func TestAssessOverload(t *testing.T) {
 			name: "socket limit reached", prev: base(),
 			cur:      later(func(s *Sample) { s.Load.SocketsOpen, s.Load.SocketsLimit = 65503, 65504 }),
 			want:     want{signals: []Signal{SignalSocketsExhausted}, published: map[Signal]bool{SignalSocketsExhausted: true}},
-			baseline: true, supported: true, windowSecs: 300,
+			baseline: true, supported: true,
 		},
 		{
 			name: "tor restarted: counters count from zero", prev: func() Sample {
@@ -198,8 +196,8 @@ func TestAssessOverload(t *testing.T) {
 				s.Read, s.Written = 100, 100
 				s.Load.TCPExhaustion = 2
 			}),
-			want:     want{signals: []Signal{SignalTCPExhaustion}, general: true, published: map[Signal]bool{SignalTCPExhaustion: true}, summary: "2 connections failed because no local TCP port was free"},
-			baseline: true, restarted: true, supported: true, windowSecs: 300,
+			want:     want{signals: []Signal{SignalTCPExhaustion}, published: map[Signal]bool{SignalTCPExhaustion: true}, summary: "2 connections failed because no local TCP port was free"},
+			baseline: true, restarted: true, supported: true,
 		},
 		{
 			name: "samples out of order are no baseline", prev: realSample(t, t1.Add(time.Hour)),
@@ -217,9 +215,6 @@ func TestAssessOverload(t *testing.T) {
 			if o.Baseline != tt.baseline || o.Restarted != tt.restarted || o.Supported != tt.supported {
 				t.Errorf("baseline/restarted/supported = %v/%v/%v", o.Baseline, o.Restarted, o.Supported)
 			}
-			if o.Window().Seconds() != tt.windowSecs {
-				t.Errorf("window %v", o.Window())
-			}
 			var got []Signal
 			for _, f := range o.Findings {
 				got = append(got, f.Signal)
@@ -233,16 +228,8 @@ func TestAssessOverload(t *testing.T) {
 			if strings.Join(sigStrings(got), ",") != strings.Join(sigStrings(tt.want.signals), ",") {
 				t.Errorf("signals %v, want %v", got, tt.want.signals)
 			}
-			if o.General() != tt.want.general {
-				t.Errorf("General() = %v", o.General())
-			}
 			if tt.want.summary != "" && len(o.Findings) > 0 && o.Findings[0].Summary != tt.want.summary {
 				t.Errorf("summary %q, want %q", o.Findings[0].Summary, tt.want.summary)
-			}
-			for _, sig := range tt.want.signals {
-				if !o.Fired(sig) {
-					t.Errorf("Fired(%s) = false", sig)
-				}
 			}
 		})
 	}

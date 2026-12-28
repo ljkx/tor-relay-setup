@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/ljkx/tor-relay-setup/internal/host"
+	"github.com/ljkx/tor-relay-setup/internal/keys/keystest"
 )
 
 // testdata holds a signing certificate and master public key made with
@@ -228,11 +229,15 @@ func TestExportAndRemoveMaster(t *testing.T) {
 
 func TestInstallSigning(t *testing.T) {
 	t.Parallel()
-	secret := append([]byte("== ed25519v1-secret: type4 ==\x00\x00\x00"), bytes.Repeat([]byte{1}, 64)...)
-	cert := readTestdata(t, SigningCert)
+	secret, cert, public := keystest.SigningPair(expiry)
 	now := expiry.Add(-24 * time.Hour)
+	relayKeys := func() *host.Fake {
+		h := fakeKeys(t, false)
+		h.Files[keyDir+"/"+MasterPublic] = public
+		return h
+	}
 
-	h := fakeKeys(t, false)
+	h := relayKeys()
 	h.Files[keyDir+"/"+SigningCert] = []byte("old cert")
 	c, err := InstallSigning(h, keyDir, "_tor-relay2", secret, cert, now)
 	if err != nil {
@@ -259,9 +264,9 @@ func TestInstallSigning(t *testing.T) {
 		want   string
 	}{
 		{"other relay", other, secret, cert, now, "another relay"},
-		{"expired", fakeKeys(t, false), secret, cert, expiry.Add(time.Hour), "already expired"},
-		{"bad secret", fakeKeys(t, false), []byte("nope"), cert, now, "not an ed25519 signing key"},
-		{"bad cert", fakeKeys(t, false), secret, []byte("nope"), now, SigningCert},
+		{"expired", relayKeys(), secret, cert, expiry.Add(time.Hour), "already expired"},
+		{"bad secret", relayKeys(), []byte("nope"), cert, now, "not an ed25519 signing key"},
+		{"bad cert", relayKeys(), secret, []byte("nope"), now, SigningCert},
 	}
 	for _, r := range refusals {
 		before := string(r.h.Files[keyDir+"/"+SigningCert])
@@ -339,5 +344,26 @@ func TestConfirmAndLifetime(t *testing.T) {
 		if ValidLifetime(s) != want {
 			t.Errorf("ValidLifetime(%q) = %v", s, !want)
 		}
+	}
+}
+
+// tor does not start with a certificate for another signing key, for example
+// when only one of the two files of a renewal was copied over.
+func TestInstallSigningRejectsMismatchedPair(t *testing.T) {
+	t.Parallel()
+	now := expiry.Add(-48 * time.Hour)
+	secret, cert, public := keystest.SigningPair(expiry)
+	otherSecret, _, _ := keystest.SigningPair(expiry)
+
+	h := host.NewFake()
+	h.Files[keyDir+"/"+MasterPublic] = public
+	if _, err := InstallSigning(h, keyDir, "debian-tor", otherSecret, cert, now); err == nil || !strings.Contains(err.Error(), "different renewals") {
+		t.Errorf("mismatched pair: err = %v", err)
+	}
+	if len(h.Files) != 1 {
+		t.Error("a rejected pair changed the key directory")
+	}
+	if _, err := InstallSigning(h, keyDir, "debian-tor", secret, cert, now); err != nil {
+		t.Errorf("matching pair: %v", err)
 	}
 }

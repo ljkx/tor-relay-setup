@@ -159,7 +159,7 @@ func newConsole() *console {
 			return newTask(a, c, "Update Tor", updateTask())
 		}},
 		{key: "b", label: "Back up keys", desc: "Archive identity + family keys to /root", run: func(a *App, c *console) (screen, tea.Cmd) {
-			return newTask(a, c, "Back up keys"+instanceTitle(c.selected()), backupTask(c.selected(), c.report.Family.KeyDirectory))
+			return newTask(a, c, "Back up keys"+instanceTitle(c.selected()), backupTask(c.selected()))
 		}},
 		{key: "w", label: "Reconfigure", desc: "Run the full setup wizard again", run: func(a *App, c *console) (screen, tea.Cmd) {
 			prefill, ok := instanceSetup(a.opt.Host, c.selected())
@@ -447,12 +447,12 @@ func (c *console) update(a *App, msg tea.Msg) (screen, tea.Cmd) {
 	}
 	c.filterActions()
 	switch k := key.String(); k {
-	case "up", "k":
+	case "up":
 		c.cursor = (c.cursor - 1 + len(c.actions)) % len(c.actions)
-	case "down", "j", "tab":
+	case "down", "tab":
 		c.cursor = (c.cursor + 1) % len(c.actions)
 	case "enter":
-		return c.actions[c.cursor].run(a, c)
+		return c.start(a, c.actions[c.cursor])
 	case "[", "]":
 		// Switch relay instance (several relays on this server).
 		if n := len(c.instances); n > 1 {
@@ -468,11 +468,20 @@ func (c *console) update(a *App, msg tea.Msg) (screen, tea.Cmd) {
 		for i, act := range c.actions {
 			if key.String() == act.key {
 				c.cursor = i
-				return act.run(a, c)
+				return c.start(a, act)
 			}
 		}
 	}
 	return c, nil
+}
+
+// start runs an action. Until the first report tells which relay this
+// server runs, an action could work on the wrong one.
+func (c *console) start(a *App, act action) (screen, tea.Cmd) {
+	if !c.loaded && act.key != "q" && act.key != "r" {
+		return c, toast("Still checking the relay…")
+	}
+	return act.run(a, c)
 }
 
 func (c *console) view(a *App) string {
@@ -481,10 +490,14 @@ func (c *console) view(a *App) string {
 	menuW := 34
 	cardsW := w - menuW - 1
 	stacked := cardsW < 60
-	if stacked {
-		cardsW, menuW = w, w
-	}
 	c.filterActions()
+	if stacked {
+		menu := c.compactMenu(t, w)
+		if !c.loaded {
+			return menu + "\n" + panel(t, "Relay", a.spin.View()+" "+t.Subtle.Render("Checking the relay…"), w, false)
+		}
+		return c.switcher(a, w) + menu + "\n" + c.cards(a, w)
+	}
 
 	var menu strings.Builder
 	for i, act := range c.actions {
@@ -506,11 +519,26 @@ func (c *console) view(a *App) string {
 		return lipgloss.JoinHorizontal(lipgloss.Top, menuPanel, " ", panel(t, "Relay", body, cardsW, false))
 	}
 	cards := c.cards(a, cardsW)
-	top := c.switcher(a, w)
-	if stacked {
-		return top + cards + "\n" + menuPanel
+	return c.switcher(a, w) + lipgloss.JoinHorizontal(lipgloss.Top, menuPanel, " ", cards)
+}
+
+// compactMenu is the actions in columns, for a terminal too narrow to put
+// them beside the cards. Up and down follow the columns.
+func (c *console) compactMenu(t Theme, width int) string {
+	const itemW = 23
+	cols := max((width-4)/itemW, 1)
+	rows := (len(c.actions) + cols - 1) / cols
+	lines := make([]string, rows)
+	for i, act := range c.actions {
+		item := fmt.Sprintf(" %s  %-*s", act.key, itemW-6, act.label)
+		if i == c.cursor {
+			item = t.Selected.Render(item)
+		} else {
+			item = " " + t.Key.Render(act.key) + item[1+len(act.key):]
+		}
+		lines[i%rows] += item + " "
 	}
-	return top + lipgloss.JoinHorizontal(lipgloss.Top, menuPanel, " ", cards)
+	return panel(t, "Actions", strings.Join(lines, "\n")+"\n"+t.Subtle.Render(" "+c.actions[c.cursor].desc), width, true)
 }
 
 // switcher renders the instance tabs and the all-relays health line above
@@ -589,24 +617,10 @@ func (c *console) cards(a *App, width int) string {
 	if withDir.Directory == nil {
 		withDir.Directory = c.dir
 	}
-	reach := t.Subtle.Render("not tested since startup")
-	switch verdict, _ := withDir.ReachabilityVerdict(); {
-	case r.Reachability.IPv4 && r.Reachability.IPv6:
-		reach = statusIcon(t, true, false) + " reachable (IPv4 + IPv6)"
-	case r.Reachability.IPv4:
-		reach = statusIcon(t, true, false) + " reachable"
-	case verdict == status.ReachNo:
-		reach = statusIcon(t, false, false) + " not reachable from outside"
-	case verdict == status.ReachYes:
-		reach = statusIcon(t, true, false) + " reachable (in consensus)"
-	}
-	version := r.Tor.Version
-	if version == "" {
-		version = "not installed"
-	}
+	reach := reachCell(t, withDir)
 	healthRows := [][2]string{
-		{"Service", statusIcon(t, r.Service.Active, false) + " " + map[bool]string{true: "running", false: "stopped"}[r.Service.Active]},
-		{"tor", statusIcon(t, r.Tor.Supported, r.Tor.Installed) + " " + version},
+		{"Service", serviceCell(t, r, map[bool]string{true: "running", false: "stopped"}[r.Service.Active])},
+		{"tor", statusIcon(t, r.Tor.Supported, r.Tor.Installed || r.Tor.TimedOut) + " " + torVersion(r)},
 		{"Listener", statusIcon(t, r.Listener.IPv4 || r.Listener.IPv6, false) + " TCP " + itoa(r.Relay.ORPort)},
 		{"Reachability", reach},
 	}

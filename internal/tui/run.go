@@ -11,11 +11,10 @@ import (
 	"syscall"
 	"time"
 
-	"charm.land/huh/v2"
-
 	"github.com/ljkx/tor-relay-setup/internal/config"
 	"github.com/ljkx/tor-relay-setup/internal/host"
 	"github.com/ljkx/tor-relay-setup/internal/plan"
+	"github.com/ljkx/tor-relay-setup/internal/relay"
 	"github.com/ljkx/tor-relay-setup/internal/system"
 )
 
@@ -30,13 +29,38 @@ func RunSetup(opt Options) error {
 	return run(a)
 }
 
-// RunConsole opens the operator console.
+// RunConsole opens the operator console, on opt.Instance when it is set.
 func RunConsole(opt Options) error {
-	return run(newApp(opt, newConsole()))
+	c, err := consoleFor(opt)
+	if err != nil {
+		return err
+	}
+	return run(newApp(opt, c))
+}
+
+func consoleFor(opt Options) (*console, error) {
+	c := newConsole()
+	if opt.Instance == "" {
+		return c, nil
+	}
+	inst, err := relay.Named(opt.Instance)
+	if err != nil {
+		return nil, err
+	}
+	found, _ := relay.Discover(opt.Host)
+	if _, ok := relay.Find(found, inst.Name); !ok {
+		names := make([]string, len(found))
+		for i, f := range found {
+			names[i] = f.Name
+		}
+		return nil, fmt.Errorf("no relay instance %q on this server (found: %s); set one up with: tor-relay-setup setup --instance %s", inst.Name, joinOr(names, "none"), inst.Name)
+	}
+	c.inst = inst
+	return c, nil
 }
 
 // RunSetupPlain asks the wizard questions as plain, screen-reader-friendly
-// prompts (huh accessible mode), then applies with line-by-line output.
+// prompts, then applies with line-by-line output.
 func RunSetupPlain(opt Options, in io.Reader, out io.Writer) error {
 	facts, err := detect(opt.Host)
 	if err != nil {
@@ -48,14 +72,16 @@ func RunSetupPlain(opt Options, in io.Reader, out io.Writer) error {
 	}
 	a := newApp(opt, nil)
 	a.checks.Facts, a.checks.FactsReady = facts, true
+	if len(facts.IPv6) > 0 {
+		fmt.Fprintln(out, "Testing this server's IPv6…")
+		a.checks.update(checkIPv6()())
+	}
 	w := newWizard(a, prefill)
-	if err := w.form.WithAccessible(true).WithInput(in).WithOutput(out).Run(); err != nil {
-		if errors.Is(err, huh.ErrUserAborted) {
-			return ErrAborted
-		}
+	p := newPrompter(in, out)
+	if err := p.run(w.pages); err != nil {
 		return err
 	}
-	return RunApplyPlain(opt, w.ans.setup(), facts, false, in, out)
+	return RunApplyPlain(opt, w.ans.setup(), facts, false, p.in, out)
 }
 
 // RunApplyPlain prints the plan and applies it with plain output. When yes
@@ -75,13 +101,23 @@ func RunApplyPlain(opt Options, s config.Setup, facts system.Facts, yes bool, in
 	for i, c := range plan.Changes(steps) {
 		fmt.Fprintf(out, "  %2d. %s\n", i+1, c)
 	}
+	cfg := s.RelayConfig(nil)
+	if lost := plan.LostSettings(opt.Host, s.Instance(), cfg.Render(program(opt.Version), time.Now())); len(lost) > 0 {
+		fmt.Fprintln(out, "\nThese settings of the current torrc are not carried over (a backup of the file is kept):")
+		for _, l := range lost {
+			fmt.Fprintln(out, "  "+iconWarn+" "+l)
+		}
+	}
+	for _, w := range s.Warnings() {
+		fmt.Fprintln(out, "\n"+iconWarn+" "+w)
+	}
 	if opt.DryRun {
 		fmt.Fprintln(out, "\nDry run: commands and file writes are only shown.")
 	}
 	if !yes {
-		ok := false
-		confirm := huh.NewConfirm().Title("Apply these changes now?").Value(&ok)
-		if err := confirm.RunAccessible(out, in); err != nil {
+		fmt.Fprintln(out, "\nApply these changes now?")
+		ok, err := newPrompter(in, out).yesNo(false)
+		if err != nil && !errors.Is(err, errBack) {
 			return err
 		}
 		if !ok {

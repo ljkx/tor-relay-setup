@@ -4,10 +4,14 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/ljkx/tor-relay-setup/internal/host"
 )
+
+// argv is the command line without the environment probes add (LC_ALL=C).
+func argv(c host.Command) string { return strings.Join(append([]string{c.Name}, c.Args...), " ") }
 
 func exitErr(c host.Command, code int) error {
 	return &host.ExitError{Command: c.String(), ExitCode: code}
@@ -48,7 +52,7 @@ func TestDetectFirewall(t *testing.T) {
 			name:  "firewalld active",
 			paths: []string{"firewall-cmd", "nft"},
 			handler: func(c host.Command) (host.Result, error) {
-				if c.String() == "systemctl is-active --quiet firewalld" {
+				if argv(c) == "systemctl is-active --quiet firewalld" {
 					return host.Result{}, nil
 				}
 				return host.Result{}, errors.New("unexpected " + c.String())
@@ -67,7 +71,7 @@ func TestDetectFirewall(t *testing.T) {
 			name:  "nft chain present",
 			paths: []string{"nft"},
 			handler: func(c host.Command) (host.Result, error) {
-				if c.String() == "nft list chain inet filter input" {
+				if argv(c) == "nft list chain inet filter input" {
 					return host.Result{Output: "table inet filter {\n\tchain input {\n\t}\n}\n"}, nil
 				}
 				return host.Result{}, errors.New("unexpected " + c.String())
@@ -116,14 +120,14 @@ func TestNFTRuleExists(t *testing.T) {
 `
 	f := host.NewFake()
 	f.Handler = func(c host.Command) (host.Result, error) { return host.Result{Output: listing}, nil }
-	if !NFTRuleExists(context.Background(), f, 9001) {
+	if !NFTRuleExists(context.Background(), f, Port{Number: 9001}) {
 		t.Error("rule for 9001 not found")
 	}
-	if NFTRuleExists(context.Background(), f, 900) {
+	if NFTRuleExists(context.Background(), f, Port{Number: 900}) {
 		t.Error("port 900 must not match the 9001 rule")
 	}
 	f.Handler = func(c host.Command) (host.Result, error) { return host.Result{Output: listing}, exitErr(c, 1) }
-	if NFTRuleExists(context.Background(), f, 9001) {
+	if NFTRuleExists(context.Background(), f, Port{Number: 9001}) {
 		t.Error("failed listing must report false")
 	}
 }
@@ -188,7 +192,7 @@ func TestFirewallCommands(t *testing.T) {
 		{
 			name: "nft chain",
 			fw:   Firewall{Kind: KindNFTables, Active: true, Detail: DetailNFTChainFound},
-			want: []string{`nft add rule inet filter input tcp dport 9001 accept comment '"Tor relay ORPort 9001"'`},
+			want: []string{`nft insert rule inet filter input tcp dport 9001 accept comment '"Tor relay ORPort 9001"'`},
 		},
 		{
 			name: "nft without chain",
@@ -219,7 +223,7 @@ func TestFirewallCommands(t *testing.T) {
 func TestFirewallCommandsNFTArgv(t *testing.T) {
 	// nft joins its argv and parses it, so the comment keeps its quotes.
 	cmds := FirewallCommands(Firewall{Kind: KindNFTables, Detail: DetailNFTChainFound}, 443, nil, false, false)
-	want := []string{"add", "rule", "inet", "filter", "input", "tcp", "dport", "443", "accept", "comment", `"Tor relay ORPort 443"`}
+	want := []string{"insert", "rule", "inet", "filter", "input", "tcp", "dport", "443", "accept", "comment", `"Tor relay ORPort 443"`}
 	if len(cmds) != 1 || cmds[0].Name != "nft" || !reflect.DeepEqual(cmds[0].Args, want) {
 		t.Errorf("got %+v", cmds)
 	}

@@ -38,7 +38,7 @@ Release artifacts are built by the tag-triggered [release workflow](.github/work
 - a Sigstore-signed SLSA build-provenance attestation for every archive and `.deb`: `gh attestation verify <file> -R ljkx/tor-relay-setup`
 - SPDX SBOMs listing every Go module compiled into the binary
 
-[`install.sh`](install.sh) performs the checksum check, plus the attestation check when the GitHub CLI is installed. Builds are reproducible: static, `-trimpath`, with commit timestamps.
+[`install.sh`](install.sh) performs the checksum check, plus the attestation check when the GitHub CLI is installed and logged in (under `sudo`, that means for root). Builds are reproducible: static, `-trimpath`, with commit timestamps.
 
 Run `tor-relay-setup --dry-run` first. It performs every read (including the repository and key checks) but changes nothing, and it does not need root.
 

@@ -57,7 +57,7 @@ jobs:
       - name: Prometheus rule unit tests (promtool)
         run: |
           docker run --rm -v "$PWD/docs/monitoring:/m:ro" --entrypoint promtool prom/prometheus:v3.5.0 \
-            test rules /m/dev/fleet-rules.test.yml
+            test rules /m/dev/fleet-rules.test.yml /m/dev/relay-rules.test.yml
 
   build:
     name: Build ${{ matrix.goarch }}

@@ -74,6 +74,10 @@ Type=oneshot
 ExecStart=` + opt.Executable + ` alert run --config ` + opt.ConfigPath + `
 # A hung notifier or lookup must not block the next run.
 TimeoutStartSec=3min
+# exim and dma deliver from a background child after sendmail returns, which
+# systemd would kill at the end of the run. The price: when a run times out,
+# the processes a hung notifier started keep running.
+KillMode=process
 # Monitoring yields to the relay.
 Nice=10
 # /usr, /boot and /etc are read-only; /var stays writable for the alert
@@ -92,8 +96,9 @@ ProtectKernelLogs=yes
 ProtectControlGroups=yes
 ProtectClock=yes
 ProtectHostname=yes
-# systemctl and journalctl use unix sockets; notifications and Tor Metrics use IP.
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# systemctl and journalctl use unix sockets; notifications and Tor Metrics use IP;
+# postfix's sendmail lists the network interfaces over netlink and dies without it.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 RestrictNamespaces=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes

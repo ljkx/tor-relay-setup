@@ -35,7 +35,7 @@ func TestDocumentGet(t *testing.T) {
 		{"Nickname", "OldName", true},
 		{"NICKNAME", "OldName", true},
 		{"ContactInfo", `"ops \"at\" example.org"`, true},
-		{"UnknownOption", "some value # keep me", true},
+		{"UnknownOption", "some value", true},
 		{"ORPort", "0.0.0.0:9001 NoAdvertise", true},
 		{"SocksPort", "", false},
 	}
@@ -111,10 +111,12 @@ func TestFirstORPortAndDataDirectory(t *testing.T) {
 		port    int
 		dataDir string
 	}{
+		{"ORPort 443 NoListen\nORPort 127.0.0.1:9001 NoAdvertise\n", 443, "/var/lib/tor"},
+		{"ORPort 127.0.0.1:9001 noadvertise\nORPort 443 NoListen\n", 443, "/var/lib/tor"},
 		{"ORPort 9001\n", 9001, "/var/lib/tor"},
 		{"ORPort 0.0.0.0:9001\n", 9001, "/var/lib/tor"},
 		{"ORPort [::]:443\nORPort 9001\n", 443, "/var/lib/tor"},
-		{"ORPort auto\nORPort 127.0.0.1:9050 NoAdvertise\n", 9050, "/var/lib/tor"},
+		{"ORPort auto\nORPort 127.0.0.1:9050 NoAdvertise\n", 0, "/var/lib/tor"},
 		{"#ORPort 9001\n", 0, "/var/lib/tor"},
 		{"", 0, "/var/lib/tor"},
 		{"DataDirectory /srv/tor\n", 0, "/srv/tor"},
@@ -289,6 +291,64 @@ func TestQuoteUnquote(t *testing.T) {
 	} {
 		if got := Unquote(in); got != want {
 			t.Errorf("Unquote(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestListenORPort(t *testing.T) {
+	for torrc, want := range map[string]int{
+		"ORPort 9001\n": 9001,
+		"ORPort 443 NoListen\nORPort 127.0.0.1:9001 NoAdvertise\n": 9001,
+		"ORPort 443 NoListen\n": 0,
+		"":                      0,
+	} {
+		if got := ParseDocument([]byte(torrc)).ListenORPort(); got != want {
+			t.Errorf("%q: ListenORPort = %d, want %d", torrc, got, want)
+		}
+	}
+}
+
+// tor joins lines that end in a backslash and ignores trailing comments.
+func TestDocumentReadsLikeTor(t *testing.T) {
+	a, b := strings.Repeat("A", 40), strings.Repeat("B", 40)
+	d := ParseDocument([]byte("ORPort 9001\nMyFamily $" + a + ",\\\n# a comment in between\n  $" + b + "\nExitRelay 1 # ok with the ISP\nSocksPort 0\n"))
+	if got := d.MyFamily(); !slices.Equal(got, []string{a, b}) {
+		t.Errorf("MyFamily = %q", got)
+	}
+	if v, _ := d.Get("ExitRelay"); v != "1" {
+		t.Errorf("ExitRelay = %q", v)
+	}
+	d.SetMyFamily(nil)
+	if got := string(d.Bytes()); got != "ORPort 9001\nExitRelay 1 # ok with the ISP\nSocksPort 0\n" {
+		t.Errorf("after removing MyFamily:\n%s", got)
+	}
+
+	// A line with a comment does not continue.
+	d = ParseDocument([]byte("Nickname A # x \\\nORPort 9001\n"))
+	if v, _ := d.Get("Nickname"); v != "A" || d.FirstORPort() != 9001 {
+		t.Errorf("Nickname %q, ORPort %d", v, d.FirstORPort())
+	}
+}
+
+func TestLostIn(t *testing.T) {
+	next := "Nickname New\nORPort 0.0.0.0:9001\nORPort [2001:db8::1]:9001\nSocksPort 0\nMetricsPort 127.0.0.1:9035\nMetricsPortPolicy accept 127.0.0.1\n"
+	tests := map[string]struct {
+		torrc string
+		want  []string
+	}{
+		"setup answers": {torrc: "Nickname Old\nContactInfo x\nORPort 9001\nORPort [2001:db8::2]:9001\nExitPolicy reject *:*\n" +
+			"RelayBandwidthRate 1 MBytes\nAccountingMax 5 GBytes\nsocksport 0\nMetricsPort 9035\n# DataDirectory /old\n"},
+		"unmanaged": {torrc: "ORPort 9001\nDataDirectory /srv/tor # big disk\nHiddenServiceDir /var/lib/tor/web\nSocksPort 9050\n",
+			want: []string{"DataDirectory /srv/tor", "HiddenServiceDir /var/lib/tor/web", "SocksPort 9050"}},
+		"forwarded port": {torrc: "ORPort 443 NoListen\nORPort 127.0.0.1:9001 NoAdvertise\n",
+			want: []string{"ORPort 443 NoListen", "ORPort 127.0.0.1:9001 NoAdvertise"}},
+		"one address": {torrc: "ORPort 203.0.113.5:9001\n", want: []string{"ORPort 203.0.113.5:9001"}},
+		"metrics on a VPN": {torrc: "MetricsPort 10.8.0.1:9035\nMetricsPortPolicy accept 10.8.0.0/24\n",
+			want: []string{"MetricsPort 10.8.0.1:9035", "MetricsPortPolicy accept 10.8.0.0/24"}},
+	}
+	for name, tt := range tests {
+		if got := ParseDocument([]byte(tt.torrc)).LostIn(ParseDocument([]byte(next))); !slices.Equal(got, tt.want) {
+			t.Errorf("%s: LostIn = %q, want %q", name, got, tt.want)
 		}
 	}
 }

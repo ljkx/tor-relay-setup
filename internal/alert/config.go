@@ -6,9 +6,11 @@ import (
 	"net/mail"
 	"net/url"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/BurntSushi/toml"
 )
@@ -135,7 +137,7 @@ func ParseConfig(data []byte) (Config, error) {
 			if perr.LastKey != "" {
 				where += " (" + perr.LastKey + ")"
 			}
-			return Config{}, fmt.Errorf("parse alert config: %s: %s", where, perr.Message)
+			return Config{}, fmt.Errorf("parse alert config: %s: %s", where, hideValues(perr.Message))
 		}
 		return Config{}, fmt.Errorf("parse alert config: %w", err)
 	}
@@ -150,6 +152,21 @@ func ParseConfig(data []byte) (Config, error) {
 		return Config{}, err
 	}
 	return c, nil
+}
+
+// echoedRe matches what a TOML error repeats from the file: quoted text, or
+// the number that starts "N is out of range for int64".
+var echoedRe = regexp.MustCompile(`"(?:[^"\\]|\\.)*"|'[^']*'|^[-+]?\d\S*`)
+
+// hideValues removes the parts of a TOML error that could be a piece of a
+// token. Punctuation stays: "expected '.' or '='" helps and gives nothing away.
+func hideValues(msg string) string {
+	return echoedRe.ReplaceAllStringFunc(msg, func(s string) string {
+		if strings.ContainsFunc(s, func(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }) {
+			return "(hidden)"
+		}
+		return s
+	})
 }
 
 // Validate checks every setting and returns all problems at once.

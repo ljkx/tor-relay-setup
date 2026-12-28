@@ -407,8 +407,8 @@ func TestShareInstructions(t *testing.T) {
 	}
 	got := ShareInstructions(keys, "relay2.example.org")
 	for _, want := range []string{
-		"scp /var/lib/tor/keys/fam.secret_family_key /var/lib/tor/keys/fam.public_family_id root@relay2.example.org:/root/",
-		"scp /var/lib/tor/keys/old.secret_family_key /var/lib/tor/keys/old.public_family_id root@relay2.example.org:/root/",
+		"scp /var/lib/tor/keys/fam.secret_family_key root@relay2.example.org:/root/",
+		"scp /var/lib/tor/keys/old.secret_family_key root@relay2.example.org:/root/",
 		"FamilyId " + testID,
 		"Import an existing family key",
 		"Delete the copies",

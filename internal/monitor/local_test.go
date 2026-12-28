@@ -450,6 +450,14 @@ func TestNFTHandles(t *testing.T) {
 	if !s.Ran("nft delete rule inet filter input handle 7") || !s.Ran("nft delete rule inet filter input handle 8") || s.Ran("handle 9") || s.Ran("handle 5") {
 		t.Errorf("nft: %q", s.CommandLines())
 	}
+	if hasNote(&rec, "A reboot brings") {
+		t.Errorf("notes %q", rec.notes)
+	}
+	// A rule the operator also saved comes back at the next boot.
+	s.Files[system.NFTablesConf] = []byte(listing)
+	if err := in.closePublicPorts(context.Background(), s, reporterFunc(rec.events)); err != nil || !hasNote(&rec, "A reboot brings", "tcp dport 443 accept") {
+		t.Errorf("notes %q %v", rec.notes, err)
+	}
 }
 
 func TestDetectTunnel(t *testing.T) {

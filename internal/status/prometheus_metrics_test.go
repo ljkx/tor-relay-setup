@@ -32,19 +32,17 @@ func realLoadSample(t *testing.T, at time.Time) metrics.Sample {
 
 // fullLoadMetrics fills every part of LoadMetrics.
 func fullLoadMetrics(t *testing.T) LoadMetrics {
-	prev := realLoadSample(t, loadNow.Add(-5*time.Minute))
 	cur := realLoadSample(t, loadNow)
 	cur.Load.OnionskinsProcessed.Ntor += 5000
 	cur.Load.OnionskinsDropped.Ntor += 100
 	cur.Load.RateLimitWrite = 3
-	o := metrics.AssessOverload(prev, cur)
 	cfg, err := metrics.ParseAccountingConfig("100 GBytes", "sum", "month 1 00:00")
 	if err != nil {
 		t.Fatal(err)
 	}
 	a := metrics.AssessAccounting(cfg, metrics.AccountingUsage{Read: 30 << 30, Written: 20 << 30, LastWritten: loadNow}, loadNow)
 	return LoadMetrics{
-		MetricsPort: true, Sample: &cur, Overload: &o, Accounting: &a,
+		MetricsPort: true, Sample: &cur, Accounting: &a,
 		Directory: &onionoo.Relay{OverloadGeneral: loadNow.Add(-2 * time.Hour)}, Now: loadNow,
 	}
 }
@@ -67,12 +65,6 @@ func TestWriteLoadPrometheus(t *testing.T) {
 		`tor_relay_setup_overload_rate_limit_reached_total{tor_instance="default",side="write"} 3`,
 		"tor_relay_setup_overload_sockets_open{tor_instance=\"default\"} 209\n",
 		"tor_relay_setup_overload_sockets_limit{tor_instance=\"default\"} 1048544\n",
-		`tor_relay_setup_overload_signal{tor_instance="default",signal="onionskins_dropped",line="overload-general"} 1`,
-		`tor_relay_setup_overload_signal{tor_instance="default",signal="oom",line="overload-general"} 0`,
-		`tor_relay_setup_overload_signal{tor_instance="default",signal="sockets_exhausted",line="overload-fd-exhausted"} 0`,
-		`tor_relay_setup_overload_signal{tor_instance="default",signal="rate_limited",line="overload-ratelimits"} 1`,
-		"tor_relay_setup_overload_general{tor_instance=\"default\"} 1\n",
-		"tor_relay_setup_overload_window_seconds{tor_instance=\"default\"} 300\n",
 		"tor_relay_setup_directory_overloaded{tor_instance=\"default\"} 1\n",
 		"tor_relay_setup_directory_overload_general_timestamp_seconds{tor_instance=\"default\"} 1791669600\n",
 		`tor_relay_setup_accounting_max_bytes{tor_instance="default",rule="sum"} 107374182400`,
@@ -110,7 +102,7 @@ func TestWriteLoadPrometheus(t *testing.T) {
 			t.Errorf("bad sample line %q", line)
 		}
 	}
-	if families != strings.Count(out, "# TYPE ") || families < 20 {
+	if families != strings.Count(out, "# TYPE ") || families < 17 {
 		t.Errorf("%d families", families)
 	}
 }
@@ -130,14 +122,6 @@ func TestWriteLoadPrometheusPartial(t *testing.T) {
 		{
 			name: "named instance", m: LoadMetrics{Instance: "fast2", MetricsPort: true},
 			want: []string{`tor_relay_setup_metricsport_up{tor_instance="fast2"} 0`}, absent: []string{"default"},
-		},
-		{
-			name: "no baseline yet", m: func() LoadMetrics {
-				s := realLoadSample(t, loadNow)
-				o := metrics.AssessOverload(metrics.Sample{}, s)
-				return LoadMetrics{MetricsPort: true, Sample: &s, Overload: &o}
-			}(),
-			want: []string{`tor_relay_setup_overload_sockets_open{tor_instance="default"} 209`}, absent: []string{"overload_signal", "overload_general"},
 		},
 		{
 			name: "accounting off, not overloaded", m: LoadMetrics{

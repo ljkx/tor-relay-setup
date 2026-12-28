@@ -73,7 +73,7 @@ func Run(ctx context.Context, o Options) error {
 	if len(o.Config.Users) == 0 && o.Config.MetricsTokenSHA256 == "" && !o.Config.MetricsOpen() {
 		return errors.New("nobody could log in: add a user (tor-relay-setup fleet serve passwd USER) or a metrics token (fleet serve token)")
 	}
-	tlsCfg, err := TLSConfig(o.Config, o.Host)
+	tlsCfg, err := TLSConfig(o.Config, o.Host, o.Log)
 	if err != nil {
 		return err
 	}

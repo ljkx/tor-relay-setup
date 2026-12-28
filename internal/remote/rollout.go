@@ -82,7 +82,7 @@ func (f *Fleet) Rollout(ctx context.Context, opt RolloutOptions) ([]HostResult, 
 			t.label = e.Address + "/" + e.Nickname()
 		}
 		results[i] = HostResult{Host: e.Address, Relay: relayName(t), Outcome: Skipped}
-		if stop == nil && ctx.Err() != nil {
+		if ctx.Err() != nil {
 			stop = ctx.Err()
 		}
 		if stop != nil {

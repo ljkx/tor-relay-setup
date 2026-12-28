@@ -4,7 +4,7 @@
 ╭────────────────────────────────────────────────────────╮ ╭────────────────────────────────────────────────────────╮
 │ Relay                                                  │ │ System                                                 │
 │ Mode         Guard / middle relay                      │ │ Bandwidth    ≈ 13.4 Mbit/s steady                      │
-│ Nickname     TestRelay                                 │ │ Monthly cap  8381 GBytes/month (safety cap)            │
+│ Nickname     TestRelay                                 │ │ Traffic cap  8381 GBytes/month (safety cap)            │
 │ ContactInfo  tor-ops@example.org                       │ │ Updates      yes (security + Tor Project)              │
 │ ORPort       9001 (IPv4) · IPv6 disabled               │ │ Firewall     auto                                      │
 │ Family       none                                      │ │ MetricsPort  off                                       │

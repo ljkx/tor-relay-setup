@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -494,6 +495,16 @@ func TestRelayConfigDoesNotAliasKeep(t *testing.T) {
 	}
 }
 
+// Applying a fleet again imports a key whose FamilyId the config also keeps.
+func TestRelayConfigListsAFamilyOnce(t *testing.T) {
+	t.Parallel()
+	s := validGuard()
+	s.Family.Keep = []string{famID("A"), famID("B")}
+	if got := s.RelayConfig([]string{famID("B"), famID("C")}).FamilyIDs; !slices.Equal(got, []string{famID("A"), famID("B"), famID("C")}) {
+		t.Errorf("FamilyIDs = %q", got)
+	}
+}
+
 func TestFromDocumentRoundTrip(t *testing.T) {
 	t.Parallel()
 	a, b := famID("A"), famID("b")
@@ -619,6 +630,126 @@ func TestFromDocumentKeepsHandWrittenRates(t *testing.T) {
 				t.Errorf("Resolve() = %+v, %v; want RateKBytes %d", bw, err, tt.wantRate)
 			}
 		})
+	}
+}
+
+// editNickname does what the console's "Edit settings" does with a torrc when
+// the operator changes only the nickname and the limits are written again.
+func editNickname(t *testing.T, torrc string) string {
+	t.Helper()
+	doc := relay.ParseDocument([]byte(torrc))
+	bw, err := FromDocument(doc).Bandwidth.Resolve()
+	if err != nil {
+		t.Fatalf("%q: Resolve: %v", torrc, err)
+	}
+	doc.Set("Nickname", "New")
+	doc.SetBandwidth(bw)
+	return string(doc.Bytes())
+}
+
+func TestHandWrittenLimitsSurvive(t *testing.T) {
+	t.Parallel()
+	tests := map[string][]string{
+		"RelayBandwidthRate 1 GBits\nRelayBandwidthBurst 1 GBits\nAccountingMax 10 TBytes\n": {
+			"RelayBandwidthRate 131072 KBytes", "RelayBandwidthBurst 131072 KBytes", "AccountingMax 10240 GBytes"},
+		"RelayBandwidthRate 1.5 MBytes\nRelayBandwidthBurst 3 MBytes\n": {
+			"RelayBandwidthRate 1536 KBytes", "RelayBandwidthBurst 3072 KBytes"},
+		"RelayBandwidthRate 1000000\n":                      {"RelayBandwidthRate 976 KBytes"},
+		"BandwidthRate 2 MBytes\nBandwidthBurst 4 MBytes\n": {"RelayBandwidthRate 2048 KBytes", "RelayBandwidthBurst 4096 KBytes"},
+		"AccountingMax 1.5 TBytes\n":                        {"AccountingMax 1536 GBytes"},
+		"AccountingMax 500 MBytes\n":                        {"AccountingMax 1 GBytes"}, // never 0, which is no cap
+		"AccountingStart day 00:00\nAccountingRule sum\nAccountingMax 40 GBytes\n": {
+			"AccountingStart day 00:00", "AccountingRule sum", "AccountingMax 40 GBytes"},
+		"AccountingStart month 15 06:30\nAccountingRule in\nAccountingMax 9000 GBytes\n": {
+			"AccountingStart month 15 06:30", "AccountingRule in", "AccountingMax 9000 GBytes"},
+	}
+	for limits, want := range tests {
+		got := editNickname(t, "Nickname Old\nORPort 9001\n"+limits)
+		for _, line := range want {
+			if !strings.Contains(got, line+"\n") {
+				t.Errorf("%q lost %q:\n%s", limits, line, got)
+			}
+		}
+	}
+}
+
+func TestAccountingStart(t *testing.T) {
+	t.Parallel()
+	b := BandwidthPlan{Mode: "accounting", MonthlyQuota: "10TB", HeadroomPercent: 10, Billing: "sum", AccountingStart: "month  15 00:00"}
+	if bw, err := b.Resolve(); err != nil || bw.AccountingStart != "month 15 00:00" {
+		t.Errorf("Resolve = %+v, %v", bw, err)
+	}
+	for _, bad := range []string{"day 00:00", "month 31 00:00", "soon"} {
+		b.AccountingStart = bad
+		if _, err := b.Resolve(); err == nil {
+			t.Errorf("a monthly quota accepted accounting_start %q", bad)
+		}
+	}
+}
+
+func TestFromDocumentReadsLikeTor(t *testing.T) {
+	t.Parallel()
+	read := func(torrc string) Setup { return FromDocument(relay.ParseDocument([]byte(torrc))) }
+	s := read("ORPort 9001\nExitRelay 1 # ok with the ISP\nOfflineMasterKey 1 # key on USB\nSandbox 1 # hardening\n")
+	if !s.IsExit() || !s.Relay.OfflineMasterKey || !s.Relay.Sandbox {
+		t.Errorf("values with a comment: exit %v, offline %v, sandbox %v", s.IsExit(), s.Relay.OfflineMasterKey, s.Relay.Sandbox)
+	}
+	s = read("ORPort 9001\nBridgeRelay 1 # unlisted\nServerTransportPlugin obfs4 exec /usr/bin/obfs4proxy\nServerTransportListenAddr obfs4 0.0.0.0:8443\n")
+	if !s.IsBridge() {
+		t.Errorf("a bridge reads as %q", s.Relay.Mode)
+	}
+	// tor exits without ExitRelay 1 when the policy accepts something.
+	if s = read("ORPort 9001\nExitPolicy accept *:443\nExitPolicy reject *:*\n"); !s.IsExit() || s.Exit.Policy != "custom" {
+		t.Errorf("implicit exit reads as %q, policy %q", s.Relay.Mode, s.Exit.Policy)
+	}
+	s = read("ORPort 9001\nExitRelay 1\nReducedExitPolicy 1\nExitPolicy reject 198.51.100.0/24:*\n")
+	if s.Exit.Policy != "reduced" || !slices.Equal(s.Exit.ExtraRules, []string{"reject 198.51.100.0/24:*"}) || len(s.Exit.CustomPolicy) != 0 {
+		t.Errorf("reduced policy with a rule in front: %+v", s.Exit)
+	}
+	s.Relay.Nickname, s.Relay.Contact = "R", "ops at example"
+	if err := s.Validate(); err != nil {
+		t.Error(err)
+	}
+	if got := string(s.RelayConfig(nil).Render("t", time.Now())); !strings.Contains(got, "ExitPolicy reject 198.51.100.0/24:*\n") || !strings.Contains(got, "ReducedExitPolicy 1\n") {
+		t.Errorf("the rule is gone after a reconfigure:\n%s", got)
+	}
+}
+
+func TestExtraRulesValidation(t *testing.T) {
+	t.Parallel()
+	s := validGuard()
+	s.Relay.Mode, s.Exit.ProviderPermission = "exit", true
+	for _, tt := range []struct {
+		policy string
+		rules  []string
+		ok     bool
+	}{
+		{"reduced", []string{"reject 198.51.100.0/24:*"}, true},
+		{"default", []string{"reject *:25"}, true},
+		{"reduced", []string{"reject *:*"}, false},
+		{"web", []string{"reject *:25"}, false},
+		{"reduced", []string{"reject"}, false},
+	} {
+		s.Exit.Policy, s.Exit.ExtraRules = tt.policy, tt.rules
+		if err := s.Validate(); (err == nil) != tt.ok || err != nil && !strings.Contains(err.Error(), "extra_rules") {
+			t.Errorf("policy %s with %q: %v", tt.policy, tt.rules, err)
+		}
+	}
+}
+
+// "FamilyId *" stands for every installed family key.
+func TestFamilyIDStar(t *testing.T) {
+	t.Parallel()
+	s := FromDocument(relay.ParseDocument([]byte("Nickname R\nContactInfo x\nORPort 9001\nFamilyId *\n")))
+	if err := s.Validate(); err != nil {
+		t.Error(err)
+	}
+	if got := string(s.RelayConfig(nil).Render("t", time.Now())); !strings.Contains(got, "\nFamilyId *\n") {
+		t.Errorf("FamilyId * is gone:\n%s", got)
+	}
+	s.Family.Keep = []string{"nope"}
+	if err := s.Validate(); err == nil || !strings.Contains(err.Error(), "keep_ids") {
+		t.Errorf("bad keep_ids: %v", err)
 	}
 }
 

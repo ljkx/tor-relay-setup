@@ -26,6 +26,8 @@ import (
 	"strings"
 	"time"
 
+	"filippo.io/edwards25519"
+
 	"github.com/ljkx/tor-relay-setup/internal/host"
 )
 
@@ -152,11 +154,21 @@ func ParsePublicKey(data []byte) (ed25519.PublicKey, error) {
 	return ed25519.PublicKey(raw), nil
 }
 
-// validSigningSecret reports whether data looks like an
-// ed25519_signing_secret_key file: the header and a 64-byte expanded key.
-func validSigningSecret(data []byte) bool {
+// signingPublic returns the public key of an ed25519_signing_secret_key file:
+// the header and a 64-byte expanded key, whose first half is the scalar.
+func signingPublic(data []byte) (ed25519.PublicKey, error) {
 	raw, err := unwrap(data, signingHeader)
-	return err == nil && len(raw) == 64
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) != 64 {
+		return nil, fmt.Errorf("signing key has %d bytes, want 64", len(raw))
+	}
+	s, err := edwards25519.NewScalar().SetBytesWithClamping(raw[:32])
+	if err != nil {
+		return nil, err
+	}
+	return new(edwards25519.Point).ScalarBaseMult(s).Bytes(), nil
 }
 
 // Identity formats an ed25519 identity the way tor logs it ("Your Tor

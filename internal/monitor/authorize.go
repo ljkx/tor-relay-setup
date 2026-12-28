@@ -10,6 +10,7 @@ import (
 	"net"
 	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -57,10 +58,18 @@ func (o *AuthorizeOptions) Normalize() error {
 		return fmt.Errorf("--from: at most %d addresses", maxFrom)
 	}
 	for _, f := range o.From {
-		if net.ParseIP(f) == nil {
-			if _, _, err := net.ParseCIDR(f); err != nil {
-				return fmt.Errorf("--from %q is not an IP address or CIDR network (host names would make sshd trust DNS)", f)
-			}
+		if net.ParseIP(f) != nil {
+			continue
+		}
+		ip, network, err := net.ParseCIDR(f)
+		if err != nil {
+			return fmt.Errorf("--from %q is not an IP address or CIDR network (host names would make sshd trust DNS)", f)
+		}
+		// sshd refuses a key whose from= has host bits set. Refused rather
+		// than masked: 203.0.113.5/24 may mean one address or 256, and only
+		// the operator knows which of them may use the key.
+		if !ip.Equal(network.IP) {
+			return fmt.Errorf("--from %q has host bits set, which sshd rejects: use %s for that one address or %s for the whole network", f, ip, network)
 		}
 	}
 	if !path.IsAbs(o.Binary) || !unitSafe(o.Binary) {
@@ -268,17 +277,15 @@ func sshdWarnings(ctx context.Context, h host.Host, r plan.Reporter) {
 	if err != nil {
 		return
 	}
+	// sshd -T prints one line per allowed user and group.
+	var users, groups []string
 	for l := range strings.Lines(res.Output) {
 		k, v, _ := strings.Cut(strings.TrimSpace(l), " ")
 		switch k {
 		case "allowusers":
-			if !strings.Contains(" "+v+" ", " "+ProbeUser+" ") && !strings.Contains(v, ProbeUser+"@") {
-				r.Note(plan.Warn, "sshd AllowUsers does not include "+ProbeUser+": add it, or the monitoring server cannot log in")
-			}
+			users = append(users, strings.Fields(v)...)
 		case "allowgroups":
-			if !strings.Contains(" "+v+" ", " "+ProbeUser+" ") {
-				r.Note(plan.Warn, "sshd AllowGroups does not include "+ProbeUser+": add the group, or the monitoring server cannot log in")
-			}
+			groups = append(groups, strings.Fields(v)...)
 		case "pubkeyauthentication":
 			if v == "no" {
 				r.Note(plan.Warn, "sshd has PubkeyAuthentication no: the monitoring key cannot be used")
@@ -288,6 +295,12 @@ func sshdWarnings(ctx context.Context, h host.Host, r plan.Reporter) {
 				r.Note(plan.Warn, "sshd AuthorizedKeysFile is "+v+": put the line from "+ProbeAuthorizedKey+" there")
 			}
 		}
+	}
+	if len(users) > 0 && !slices.ContainsFunc(users, func(u string) bool { return u == ProbeUser || strings.HasPrefix(u, ProbeUser+"@") }) {
+		r.Note(plan.Warn, "sshd AllowUsers does not include "+ProbeUser+": add it, or the monitoring server cannot log in")
+	}
+	if len(groups) > 0 && !slices.Contains(groups, ProbeUser) {
+		r.Note(plan.Warn, "sshd AllowGroups does not include "+ProbeUser+": add the group, or the monitoring server cannot log in")
 	}
 }
 

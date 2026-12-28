@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -20,6 +21,11 @@ func joinOr(parts []string, fallback string) string {
 		return fallback
 	}
 	return strings.Join(parts, ", ")
+}
+
+// joinSet joins the parts that are not empty.
+func joinSet(sep string, parts ...string) string {
+	return strings.Join(slices.DeleteFunc(parts, func(s string) bool { return s == "" }), sep)
 }
 
 func yesNo(b bool) string {

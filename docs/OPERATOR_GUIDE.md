@@ -50,16 +50,15 @@ Run more than one relay? They must be declared as one family, so clients never u
 2. **Copy the key to each additional relay** over SSH. **Relay family → Share (`s`)** prints the commands, for example:
 
    ```bash
-   scp /var/lib/tor/keys/relay-family.secret_family_key \
-       /var/lib/tor/keys/relay-family.public_family_id root@relay-2:/root/
+   scp /var/lib/tor/keys/relay-family.secret_family_key root@relay-2:/root/
    ```
 
-3. **On each additional relay**, choose *Import an existing family key* and give the path of the copied `.secret_family_key`. Delete the copies from `/root` afterwards.
+3. **On each additional relay**, choose *Import an existing family key* and give the path of the copied `.secret_family_key`. The `FamilyId` is derived from the key. Delete the copy from `/root` afterwards.
 4. **Check it**: the Relay family screen must show ✓ for every `FamilyId`. `tor-relay-setup status` warns about any `FamilyId` without its key. After a few hours, Relay Search should show the relays together.
 
 **Rotating the key:** create the new key on one relay and keep the existing FamilyId lines when asked. Import the new key everywhere, wait a few days, then **Remove a FamilyId (`x`)** for the old one.
 
-**CIISS proof:** if your ContactInfo has a `url:`, publish the family ID at `https://<your-domain>/.well-known/tor-relay/ed25519-family-id.txt` so tools can verify that the relays are yours. `tor-relay-setup proof --all` (or **console → ContactInfo proof (`c`)**) prints the exact file for every relay on the server. `proof --check` fetches the published copy and confirms it lists them. The file must be served over HTTPS, must not redirect to another domain, and must never contain the secret key; the check fails loudly if it does.
+**CIISS proof:** if your ContactInfo has a `url:`, publish the family ID at `https://<your-domain>/.well-known/tor-relay/ed25519-family-id.txt` so tools can verify that the relays are yours. `tor-relay-setup proof --all` (or **console → ContactInfo proof (`c`)**) prints the exact file for every relay on the server. `proof --check` fetches the published copy and confirms it lists them. The file must be served over HTTPS, must not redirect to another domain, and must never contain the secret key; the check fails loudly if it does. It also fails when there is nothing to check, for example because a ContactInfo has no `url:`.
 
 **MyFamily:** fingerprint lists are the pre-0.4.9 method, and Tor 0.4.8 is end-of-life, so current clients only use `FamilyId`. Once FamilyId is in place, **Relay family → Remove legacy MyFamily (`m`)** cleans up the old list.
 
@@ -68,7 +67,7 @@ Run more than one relay? They must be declared as one family, so clients never u
 - **Steady monthly budget** (recommended for VPS quotas) turns the quota into `RelayBandwidthRate`/`Burst`, calculated so the budget lasts a 31-day month. `AccountingMax` stays in place as a fuse. `10TB` is read as 10¹² bytes, the way providers bill it.
 - **Manual rate** suits a server whose bandwidth you know and don't need to meter.
 - **AccountingMax only** lets the relay run at full speed and then hibernate until the next period. Tor docs call this out as the less useful option.
-- **Keep the current limits** appears when you reconfigure a relay whose torrc has hand-written limits. They are carried over exactly.
+- **Keep the current limits** appears when you reconfigure a relay whose torrc has hand-written limits. They are carried over exactly, with the day the accounting period starts. In a config, set that day with `bandwidth.accounting_start = "month 15 00:00"`.
 - If the relay still hibernates, raise the headroom or choose *in + out combined* in **console → Edit settings (`e`)**.
 
 ## Repeatable setups
@@ -79,6 +78,10 @@ The wizard's review screen saves your answers with `s`. You can also start from 
 tor-relay-setup apply --config relay.toml --dry-run    # every change, nothing touched
 sudo tor-relay-setup apply --config relay.toml --yes   # unattended
 ```
+
+The tool writes the whole torrc. If the current one has settings the tool does not manage (`DataDirectory`, for example), the review screen and `--plain` name each one that will be gone, and a backup of the file is kept. To change one value and leave every other line alone, use **console → Edit settings (`e`)**.
+
+Without a terminal, or with `--plain`, the wizard asks line by line: Enter keeps the answer in brackets, `<` goes back, and `-` clears an optional answer. If the input ends early, nothing is applied.
 
 Keep one file per relay in version control. The only values that should differ between relays are the nickname and, for family members, `family.mode = "import"` with the key path.
 
@@ -131,7 +134,7 @@ tor-relay-setup apply --inventory fleet.toml --only relay2   # just some relays
 
 - **SSH:** your `~/.ssh/config`, keys, jump hosts, and `known_hosts` apply, and connections are shared per host for the run. Ports and other options belong in `~/.ssh/config`; addresses are `[user@]host` only.
 - **Remote user:** must be root or have passwordless `sudo`, since the remote side runs without a terminal. Each host must have the same CPU architecture as your workstation, because it gets a copy of this binary for the run.
-- **Family:** with `family.mode = "generate"`, the first relay runs alone and creates the family key. The rest then import it, `parallel` servers at a time, with relays on the same server one after another. If the family host fails, the rest are skipped, so the fleet never ends up in separate families.
+- **Family:** with `family.mode = "generate"`, the first relay runs alone and creates the family key. The rest then import it, `parallel` servers at a time, with relays on the same server one after another. If the family host fails, the rest are skipped, so the fleet never ends up in separate families. Applying the inventory again keeps the family: a family host that already has the key keeps it. With `--only`, the key still comes from the family host, even when you leave that relay out; if it has no key yet, or cannot be reached, nothing is applied.
 - **Failures:** `--keep-going` continues after a failed host (except the family host). A summary table ends every run.
 - **One-off runs:** `apply --config relay.toml --host … --host …` still works, but every host then gets the same nickname.
 
@@ -243,6 +246,7 @@ Exits carry the legal and abuse load of the network, so preparation matters more
 - Set reverse DNS to something like `tor-exit.example.org`.
 - Turn on the **exit notice** (wizard, or **console → Exit policy (`x`)**). tor itself then serves [`tor-exit-notice.html`](examples/tor-exit-notice.html) on port 80 (`DirPort 80` with `DirPortFrontPage`), so anyone who looks up the IP address learns it is a Tor exit. Edit the page's placeholders; the tool never overwrites an existing page.
 - Keep the **local Unbound resolver** the tool installs. Don't forward DNS to large public resolvers. For busy exits, watch `tor_relay_exit_dns_error_total` via MetricsPort.
+- To block one network, for example after a complaint, put a rule in front of the policy: `exit.extra_rules = ["reject 203.0.113.0/24:*"]`. Rules like that in an existing torrc are kept when you reconfigure.
 - Start with `ReducedExitPolicy` (`exit.policy = "reduced"`), Tor's built-in list of common ports. The other choices:
   - `web`: 80 and 443 only;
   - `default`: Tor's default policy, which draws more complaints;
@@ -295,7 +299,7 @@ A relay's identity is its ed25519 master key plus an RSA key. By default both st
 
 | Symptom | Check |
 | --- | --- |
-| No "reachable from the outside" line | The ORPort is blocked. Check `ufw status`, the provider's cloud firewall or security group, and NAT. The console's Health card shows whether tor is listening. |
+| No "reachable from the outside" line | The ORPort is blocked. Check `ufw status` (or `nft list ruleset`: a rule the tool adds to nftables is live only, so also add it to `/etc/nftables.conf`, or it is gone after a reboot), the provider's cloud firewall or security group, and NAT. The console's Health card shows whether tor is listening. |
 | IPv6 address never published | The wizard shows how many IPv6 directory authorities answered. Check that the provider firewall allows inbound IPv6 on the ORPort. If it keeps failing, reconfigure without IPv6. |
 | `FamilyId … key missing` | The key file is missing from the key directory or has the wrong owner. Re-import it. Files must be owned by `debian-tor` with mode `600`. |
 | Relay hibernates mid-month | The quota is too small for the configured rate. Raise the headroom in **Edit settings**. `alert` warns when the budget is on course to run out early. |
@@ -312,7 +316,7 @@ A failed apply shows the failing step, a hint, and the path of the full log. Eve
 
 ## Uninstalling this tool
 
-`sudo tor-relay-setup uninstall` removes the tool's own state and logs (`/var/lib/tor-relay-setup`, `/var/log/tor-relay-setup`), then offers to remove the binary itself. `--yes` removes it without asking. If you installed the `.deb`, it tells you to run `sudo apt remove tor-relay-setup` instead.
+`sudo tor-relay-setup uninstall` removes the tool's own state and logs (`/var/lib/tor-relay-setup`, `/var/log/tor-relay-setup`), then offers to remove the binary itself. `--yes` removes it without asking. If you installed the `.deb`, it tells you to run `sudo apt remove tor-relay-setup` instead. On a monitoring server, run `sudo tor-relay-setup monitor uninstall` first; `uninstall` refuses while the fleet service is installed.
 
 It never removes Tor, the torrc, `/var/lib/tor`, identity or family keys, firewall rules, logs, Unbound, or hostname changes. Those belong to the operator.
 

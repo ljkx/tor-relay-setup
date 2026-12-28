@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -16,12 +17,13 @@ type Document struct {
 	trailingNewline bool
 }
 
-// ParseDocument splits data into lines. It never fails: anything that is
-// not a comment or blank is treated as a "Key value" directive.
+// ParseDocument splits data into lines; a directive continued over several
+// lines stays one element. It never fails: anything that is not a comment or
+// blank is treated as a "Key value" directive.
 func ParseDocument(data []byte) *Document {
 	d := &Document{trailingNewline: len(data) == 0 || data[len(data)-1] == '\n'}
 	if len(data) > 0 {
-		d.lines = strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
+		d.lines = joinContinued(strings.Split(strings.TrimSuffix(string(data), "\n"), "\n"))
 	}
 	return d
 }
@@ -39,9 +41,9 @@ func (d *Document) Bytes() []byte {
 	return []byte(s)
 }
 
-// Get returns the value of the first active occurrence of key: the rest of
-// the line after the key, trimmed. Quoted values stay quoted (see Unquote)
-// and trailing comments are not stripped.
+// Get returns the value of the first active occurrence of key as tor reads
+// it: trimmed and without a trailing comment. Quoted values stay quoted (see
+// Unquote).
 func (d *Document) Get(key string) (string, bool) {
 	for _, line := range d.lines {
 		if k, v, ok := splitDirective(line); ok && strings.EqualFold(k, key) {
@@ -132,7 +134,6 @@ func (d *Document) SetFamilyIDs(ids []string) {
 func (d *Document) MyFamily() []string {
 	var out []string
 	for _, v := range d.GetAll("MyFamily") {
-		v, _, _ = strings.Cut(v, "#")
 		for _, f := range strings.Fields(strings.ReplaceAll(v, ",", " ")) {
 			if ValidFingerprint(f) {
 				out = append(out, NormalizeFingerprint(f))
@@ -173,14 +174,17 @@ func (d *Document) SetMetricsPort(addr string) {
 	d.replaceBlock(at, append([]string{metricsComment}, metricsLines(addr)...))
 }
 
-// SetBandwidth removes RelayBandwidthRate/Burst, every Accounting* setting
-// and their managed comments (including the ones Render writes), then
+// SetBandwidth removes RelayBandwidthRate/Burst, the process-wide
+// BandwidthRate/Burst (the lower of the two pairs wins in tor), every
+// Accounting* setting and their managed comments (including the ones Render
+// writes), then
 // writes a "# Managed bandwidth and traffic settings." block for whatever b
 // configures, where the old settings were or at the end. BandwidthNone
 // leaves no limits.
 func (d *Document) SetBandwidth(b Bandwidth) {
 	at := d.removeManaged([]string{bandwidthComment, rateComment, accountingComment},
-		"RelayBandwidthRate", "RelayBandwidthBurst", "AccountingStart", "AccountingRule", "AccountingMax")
+		"RelayBandwidthRate", "RelayBandwidthBurst", "BandwidthRate", "BandwidthBurst",
+		"AccountingStart", "AccountingRule", "AccountingMax")
 	lines := append(b.rateLines(), b.accountingLines()...)
 	if len(lines) == 0 {
 		return
@@ -191,13 +195,28 @@ func (d *Document) SetBandwidth(b Bandwidth) {
 // ORPorts returns every ORPort value in order.
 func (d *Document) ORPorts() []string { return d.GetAll("ORPort") }
 
-// FirstORPort returns the port number of the first ORPort that names one
-// ("9001", "0.0.0.0:9001", "[::]:443 NoListen"), or 0 if none does.
-func (d *Document) FirstORPort() int {
-	if ports := d.ORPortNumbers(); len(ports) > 0 {
-		return ports[0]
+// FirstORPort returns the port other relays connect to: the first ORPort
+// that names a port ("9001", "0.0.0.0:9001", "[::]:443") without NoAdvertise,
+// or 0 if none does.
+func (d *Document) FirstORPort() int { return d.orPortWithout("NoAdvertise") }
+
+// ListenORPort returns the port tor opens: the first ORPort without
+// NoListen, or 0. It differs from FirstORPort when something in front of tor
+// forwards the port ("ORPort 443 NoListen", "ORPort 9001 NoAdvertise").
+func (d *Document) ListenORPort() int { return d.orPortWithout("NoListen") }
+
+func (d *Document) orPortWithout(flag string) int {
+	for _, v := range d.ORPorts() {
+		if n := PortNumber(v); n > 0 && !hasORPortFlag(v, flag) {
+			return n
+		}
 	}
 	return 0
+}
+
+func hasORPortFlag(v string, flags ...string) bool {
+	f := strings.Fields(v)
+	return len(f) > 1 && slices.ContainsFunc(f[1:], func(s string) bool { return matchesKey(s, flags) })
 }
 
 // ORPortNumbers returns the distinct port numbers of every ORPort line, in
@@ -210,6 +229,47 @@ func (d *Document) ORPortNumbers() []int {
 		}
 	}
 	return out
+}
+
+// managedKeys are the options the setup answers decide: Render writes them,
+// or leaves them out on purpose.
+var managedKeys = []string{
+	"Nickname", "ContactInfo", "FamilyId", "OfflineMasterKey", "Sandbox",
+	"ExitRelay", "ReducedExitPolicy", "ExitPolicy", "IPv6Exit", "DirPort", "DirPortFrontPage",
+	"BridgeRelay", "BridgeDistribution", "AssumeReachable", "ExtORPort",
+	"ServerTransportPlugin", "ServerTransportListenAddr", "ServerTransportOptions",
+	"RelayBandwidthRate", "RelayBandwidthBurst", "BandwidthRate", "BandwidthBurst",
+	"AccountingStart", "AccountingRule", "AccountingMax",
+}
+
+// LostIn returns the directives of d that are silently gone when next
+// replaces it: options this tool does not manage (DataDirectory, a hidden
+// service, MaxMemInQueues), ORPort lines with flags or an address of their
+// own, and a MetricsPort other hosts can reach.
+func (d *Document) LostIn(next *Document) []string {
+	var lost []string
+	for _, line := range d.lines {
+		k, v, ok := splitDirective(line)
+		if !ok || matchesKey(k, managedKeys) || slices.Contains(next.GetAll(k), v) {
+			continue
+		}
+		addr, flags, _ := strings.Cut(v, " ")
+		switch {
+		case strings.EqualFold(k, "ORPort"):
+			ap, err := netip.ParseAddrPort(addr)
+			if flags == "" && (err != nil || !ap.Addr().Is4() || ap.Addr().IsUnspecified()) {
+				continue // the port and IPv6 address are setup answers
+			}
+		case matchesKey(k, []string{"MetricsPort", "MetricsPortPolicy"}):
+			at, _ := d.Get("MetricsPort")
+			at, _, _ = strings.Cut(at, " ")
+			if _, err := strconv.Atoi(at); err == nil || validMetricsAddr(at) {
+				continue // off, or local only as this tool writes it
+			}
+		}
+		lost = append(lost, strings.TrimSpace(k+" "+v))
+	}
+	return lost
 }
 
 // MetricsPortNumber returns the port of the MetricsPort line, or 0.
@@ -295,9 +355,15 @@ func Unquote(v string) string {
 	return b.String()
 }
 
-// splitDirective parses an active line into key and trimmed value. ok is
-// false for blank and comment lines.
+// splitDirective parses an active line into its key and the value tor sees.
+// ok is false for blank and comment lines.
 func splitDirective(line string) (key, value string, ok bool) {
+	key, value, ok = rawDirective(line)
+	return key, activeValue(value), ok
+}
+
+// rawDirective is splitDirective without interpreting the value.
+func rawDirective(line string) (key, value string, ok bool) {
 	t := strings.TrimSpace(line)
 	if t == "" || t[0] == '#' {
 		return "", "", false
@@ -307,6 +373,48 @@ func splitDirective(line string) (key, value string, ok bool) {
 		return t, "", true
 	}
 	return t[:i], strings.TrimSpace(t[i:]), true
+}
+
+// joinContinued merges a directive that ends in a backslash with the lines
+// that continue it, newlines included. As in tor, comment lines between them
+// are skipped, and neither a quoted value nor a line with a comment
+// continues.
+func joinContinued(raw []string) []string {
+	var out []string
+	for i := 0; i < len(raw); i++ {
+		line := raw[i]
+		if _, v, ok := rawDirective(line); ok && !strings.HasPrefix(v, `"`) && !strings.Contains(line, "#") {
+			for more := strings.HasSuffix(line, `\`); more && i+1 < len(raw); {
+				i++
+				line += "\n" + raw[i]
+				more = strings.HasSuffix(raw[i], `\`) || strings.Contains(raw[i], "#")
+			}
+		}
+		out = append(out, line)
+	}
+	return out
+}
+
+// activeValue is the value tor sees: continued lines joined and comments
+// removed. Quoted values keep their quotes.
+func activeValue(v string) string {
+	if strings.HasPrefix(v, `"`) {
+		for i := 1; i < len(v); i++ {
+			switch v[i] {
+			case '\\':
+				i++
+			case '"':
+				return v[:i+1]
+			}
+		}
+		return v
+	}
+	var b strings.Builder
+	for _, l := range strings.Split(v, "\n") {
+		l, _, _ = strings.Cut(l, "#")
+		b.WriteString(strings.TrimSuffix(l, `\`))
+	}
+	return strings.TrimSpace(b.String())
 }
 
 func matchesKey(k string, keys []string) bool {

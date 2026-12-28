@@ -6,13 +6,14 @@
 // fleet dashboard and runs rolling restarts.
 //
 // A fleet that generates a family key is applied to the first generating
-// relay alone; the key it created is then fetched back and imported on
-// every further one, so the whole fleet ends up in one family. The other
-// servers are then applied concurrently (bounded), the relays of one
-// server one after another.
+// relay alone; the key it created (or already had) is then fetched back and
+// imported on every further one, so the whole fleet ends up in one family,
+// also when it is applied again or only in part. The other servers are then
+// applied concurrently (bounded), the relays of one server one after another.
 package remote
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -44,8 +45,11 @@ const (
 )
 
 // sshOptions go to every ssh and scp call, last before "--". Host key
-// checking is left to the user's configuration and is never disabled.
-var sshOptions = []string{"-o", "ConnectTimeout=10"}
+// checking is left to the user's configuration and is never disabled. The
+// ServerAlive settings (which win over ~/.ssh/config) end a connection whose
+// other side is gone after about 30 seconds; ssh would otherwise wait for
+// hours, and a dead shared connection would fail every later call.
+var sshOptions = []string{"-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=2"}
 
 // controlPersist keeps an idle shared connection open between calls.
 const controlPersist = "120s"
@@ -161,9 +165,11 @@ func controlOptions(dir string) []string {
 	}
 }
 
-// maxControlDir leaves room for "/%C" (40 hex digits) in the 104-byte
-// limit of a Unix socket path.
-const maxControlDir = 60
+// maxControlDir is the longest directory "/%C" (40 hex digits) fits in. A
+// Unix socket path holds 104 bytes on BSD and macOS (108 on Linux) with its
+// final NUL, and ssh first binds a temporary name: the path, "." and 16
+// random characters.
+const maxControlDir = 104 - 1 - len("/") - 40 - len(".") - 16
 
 // sshArgs are the options for an ssh or scp call to dest.
 func (f *Fleet) sshArgs(dest string) []string {
@@ -262,14 +268,14 @@ type fleetRun struct {
 	work    string
 
 	// share: a generated family key is copied from the family host (the
-	// first relay with family.mode = "generate") to the other generating
-	// relays. key, keyFile and id hold it once fetched.
-	share     bool
-	familyIdx int
-	sharers   int // generating relays besides the family host
-	key       []byte
-	keyFile   string
-	id        string
+	// inventory's first relay with family.mode = "generate") to the other
+	// generating relays. key, keyFile and id hold it once fetched.
+	share      bool
+	familyHost target // pos is -1 when it is not applied: no such relay, or left out by --only
+	sharers    int    // generating relays besides the family host
+	key        []byte
+	keyFile    string
+	id         string
 
 	local  map[string]localKey // import_key path → key
 	shared bool                // one config for every host (apply --host)
@@ -306,6 +312,11 @@ func (f *Fleet) Apply(ctx context.Context, opt Options) ([]HostResult, error) {
 		return nil, err
 	}
 	defer os.RemoveAll(r.work)
+	if r.share && r.familyHost.pos < 0 {
+		if err := r.joinFamily(ctx); err != nil {
+			return nil, err
+		}
+	}
 	r.intro()
 
 	results := make([]HostResult, len(r.targets))
@@ -314,10 +325,7 @@ func (f *Fleet) Apply(ctx context.Context, opt Options) ([]HostResult, error) {
 	}
 	var stop stopper
 	run := func(t target) {
-		if stop.get() == nil && ctx.Err() != nil {
-			stop.set(ctx.Err())
-		}
-		if err := stop.get(); err != nil {
+		if err := cmp.Or(ctx.Err(), stop.get()); err != nil {
 			results[t.pos].Err = err
 			return
 		}
@@ -326,7 +334,7 @@ func (f *Fleet) Apply(ctx context.Context, opt Options) ([]HostResult, error) {
 			results[t.pos].Outcome, results[t.pos].Err = Failed, err
 			f.say("[%s] FAILED: %v\n", t.label, err)
 			switch {
-			case r.share && t.pos == r.familyIdx:
+			case r.share && t.pos == r.familyHost.pos:
 				stop.set(fmt.Errorf("the family key could not be shared from %s", t.Address))
 			case !opt.KeepGoing:
 				stop.set(errors.New("stopped after an earlier failure (--keep-going continues)"))
@@ -337,11 +345,11 @@ func (f *Fleet) Apply(ctx context.Context, opt Options) ([]HostResult, error) {
 	}
 
 	rest := r.targets
-	if r.share {
-		run(r.targets[r.familyIdx])
+	if r.share && r.familyHost.pos >= 0 {
+		run(r.familyHost)
 		rest = nil
 		for _, t := range r.targets {
-			if t.pos != r.familyIdx {
+			if t.pos != r.familyHost.pos {
 				rest = append(rest, t)
 			}
 		}
@@ -378,8 +386,11 @@ func (r *fleetRun) intro() {
 		r.f.say("note: all %d relays get the nickname %s; an inventory (--inventory fleet.toml) with nickname = \"%s{n}\" gives each its own\n", n, nick, nick)
 	case !r.shared:
 		plan := fmt.Sprintf("%d relays on %d servers", n, len(servers(r.targets)))
-		if r.share {
-			plan += "; " + r.targets[r.familyIdx].label + " generates the family key first"
+		switch {
+		case r.share && r.familyHost.pos < 0:
+			plan += "; the family key comes from " + r.familyHost.label
+		case r.share:
+			plan += "; " + r.familyHost.label + " goes first for the family key"
 		}
 		r.f.say("Fleet: %s; up to %d servers at a time.\n", plan, r.parallel())
 	}
@@ -462,7 +473,10 @@ func (f *Fleet) prepare(opt Options) (*fleetRun, error) {
 		return nil, err
 	}
 
-	r := &fleetRun{f: f, opt: opt, exe: exe, familyIdx: -1, local: map[string]localKey{}, shared: inv.SharedNickname}
+	r := &fleetRun{f: f, opt: opt, exe: exe, familyHost: target{pos: -1}, local: map[string]localKey{}, shared: inv.SharedNickname}
+	if inv.FamilyHost != nil {
+		r.familyHost.Entry, r.familyHost.label = *inv.FamilyHost, inv.FamilyHost.Address
+	}
 	perServer := map[string]int{}
 	for _, e := range inv.Entries {
 		perServer[strings.ToLower(e.Address)]++
@@ -475,8 +489,8 @@ func (f *Fleet) prepare(opt Options) (*fleetRun, error) {
 		r.targets = append(r.targets, t)
 		switch e.Setup.Family.Mode {
 		case "generate":
-			if r.familyIdx < 0 {
-				r.familyIdx = i
+			if inv.FamilyHost == nil && r.familyHost.pos < 0 {
+				r.familyHost = t
 			} else {
 				r.sharers++
 			}
@@ -492,9 +506,8 @@ func (f *Fleet) prepare(opt Options) (*fleetRun, error) {
 			r.local[p] = k
 		}
 	}
-	if r.share = r.sharers > 0; r.share {
-		r.keyFile = r.targets[r.familyIdx].Setup.Family.KeyName + secretSuffix
-	}
+	r.share = r.sharers > 0
+	r.keyFile = r.familyHost.Setup.Family.KeyName + secretSuffix
 	// The work directory holds staged uploads and the family key: 0700.
 	if r.work, err = os.MkdirTemp("", "tor-relay-setup-fleet-"); err != nil {
 		return nil, err
@@ -502,24 +515,13 @@ func (f *Fleet) prepare(opt Options) (*fleetRun, error) {
 	return r, nil
 }
 
-// loadLocalKey reads family.import_key and its FamilyId on this machine.
+// loadLocalKey reads family.import_key on this machine.
 func loadLocalKey(s config.Setup) (localKey, error) {
-	p := s.Family.ImportKey
-	key, err := os.ReadFile(p)
+	name, key, id, err := family.Load(s.Family.ImportKey, s.Family.FamilyID)
 	if err != nil {
 		return localKey{}, err
 	}
-	if !family.ValidKey(key) {
-		return localKey{}, fmt.Errorf("%s is not a Tor family key", p)
-	}
-	id := s.Family.FamilyID
-	if pub, err := os.ReadFile(strings.TrimSuffix(p, secretSuffix) + publicSuffix); err == nil {
-		id = strings.TrimSpace(string(pub))
-	}
-	if !family.ValidID(id) {
-		return localKey{}, errors.New("no FamilyId: copy NAME.public_family_id next to the key, or set family.family_id")
-	}
-	return localKey{key: key, keyFile: filepath.Base(p), id: id}, nil
+	return localKey{key: key, keyFile: name + secretSuffix, id: id}, nil
 }
 
 // probe is what the first ssh call learns about a host.
@@ -528,6 +530,9 @@ type probe struct {
 	root bool
 	sudo bool // passwordless sudo works
 	tmp  string
+	// familyKey is "yes" or "no": whether the fleet's family key is already
+	// installed. Empty when not asked, or when only root could tell.
+	familyKey string
 }
 
 const probeScript = `printf 'TRS-ARCH %s\n' "$(uname -m)"
@@ -539,10 +544,42 @@ fi
 d=$(mktemp -d "${TMPDIR:-/tmp}/tor-relay-setup.XXXXXXXX") || exit 1
 printf 'TRS-TMP %s\n' "$d"`
 
+// asRoot sets $s to the prefix for remote commands that need root.
+const asRoot = `s=; [ "$(id -u)" = 0 ] || s='sudo -n'
+`
+
+// familyKeyScript reports whether the family key file exists, without
+// reading it.
+func familyKeyScript(keyPath string) string {
+	return asRoot + `if $s true >/dev/null 2>&1; then
+  if $s test -e ` + ShellQuote(keyPath) + `; then echo 'TRS-FAMILY-KEY yes'; else echo 'TRS-FAMILY-KEY no'; fi
+fi`
+}
+
 func (r *fleetRun) probe(ctx context.Context, t target) (probe, error) {
+	script := probeScript
+	if t.Setup.Family.Mode == "generate" {
+		k, err := r.keyPath(t)
+		if err != nil {
+			return probe{}, err
+		}
+		script += "\n" + familyKeyScript(k)
+	}
+	p, err := r.ask(ctx, t, script)
+	if err != nil {
+		return p, err
+	}
+	if p.arch == "" || !tmpPattern(p.tmp) {
+		return p, errors.New("unexpected answer from the host (is it a Linux system with a POSIX shell?)")
+	}
+	return p, nil
+}
+
+// ask runs a script on t, reads its TRS- lines and shows everything else.
+func (r *fleetRun) ask(ctx context.Context, t target, script string) (probe, error) {
 	var p probe
 	show := r.f.printer(t.label)
-	res, err := r.f.Host.Run(ctx, r.f.ssh(t.Address, probeScript, false))
+	res, err := r.f.Host.Run(ctx, r.f.ssh(t.Address, script, false))
 	for _, line := range strings.Split(res.Output, "\n") {
 		line = strings.TrimRight(line, "\r")
 		key, value, _ := strings.Cut(line, " ")
@@ -555,6 +592,8 @@ func (r *fleetRun) probe(ctx context.Context, t target) (probe, error) {
 			p.sudo = value == "yes"
 		case "TRS-TMP":
 			p.tmp = value
+		case "TRS-FAMILY-KEY":
+			p.familyKey = value
 		default:
 			if line != "" {
 				show(line)
@@ -564,10 +603,34 @@ func (r *fleetRun) probe(ctx context.Context, t target) (probe, error) {
 	if err != nil {
 		return p, commandError("ssh", err)
 	}
-	if p.arch == "" || !tmpPattern(p.tmp) {
-		return p, errors.New("unexpected answer from the host (is it a Linux system with a POSIX shell?)")
-	}
 	return p, nil
+}
+
+// joinFamily gets the family key from a family host that --only leaves out.
+// Without that key the selected relays would start a second family, so
+// everything short of finding it stops the run before any relay is changed.
+func (r *fleetRun) joinFamily(ctx context.Context) error {
+	t := r.familyHost
+	k, err := r.keyPath(t)
+	if err != nil {
+		return err
+	}
+	p, err := r.ask(ctx, t, familyKeyScript(k))
+	if err == nil && p.familyKey == "" {
+		err = errNoSudo
+	}
+	switch {
+	case err != nil:
+		return fmt.Errorf("these relays join the family of %s, which --only leaves out, but its key could not be looked up: %w", t.Address, err)
+	case p.familyKey != "yes":
+		return fmt.Errorf("these relays join the family of %s, which --only leaves out and which has no family key yet; apply it first, or add it to --only", t.Address)
+	case r.opt.DryRun:
+		return nil
+	}
+	if err := r.fetchKey(ctx, t); err != nil {
+		return fmt.Errorf("fetch the family key: %w", err)
+	}
+	return nil
 }
 
 // tmpPattern accepts the absolute, plain path mktemp printed.
@@ -598,7 +661,7 @@ func (r *fleetRun) applyHost(ctx context.Context, t target) error {
 		return err
 	}
 
-	cfg, files, err := r.payload(t, p.tmp)
+	cfg, files, err := r.payload(t, p)
 	if err != nil {
 		return err
 	}
@@ -612,18 +675,24 @@ func (r *fleetRun) applyHost(ctx context.Context, t target) error {
 	}
 	removeTmp = false
 
-	if r.share && t.pos == r.familyIdx {
+	if r.share && t.pos == r.familyHost.pos {
 		if r.opt.DryRun {
-			r.f.say("[%s] dry run: would fetch the new family key %s and import it on the other %d relays (family.mode = \"import\")\n", t.label, r.keyFile, r.sharers)
+			kind := "new"
+			if p.familyKey == "yes" {
+				kind = "installed"
+			}
+			r.f.say("[%s] dry run: would fetch the %s family key %s and import it on the other %d relays (family.mode = \"import\")\n", t.label, kind, r.keyFile, r.sharers)
 			return nil
 		}
-		if err := r.fetchKey(ctx, t, sudo); err != nil {
+		if err := r.fetchKey(ctx, t); err != nil {
 			return fmt.Errorf("applied, but fetching the family key failed: %w", err)
 		}
 		r.f.say("[%s] fetched FamilyId %s; the other relays join this family\n", t.label, r.id)
 	}
 	return nil
 }
+
+var errNoSudo = errors.New("the remote user is not root and sudo asks for a password; ssh in as root, or allow this user passwordless sudo (commands run without a terminal)")
 
 // sudo returns the prefix for privileged remote commands. ssh runs without
 // a terminal, so sudo must not need a password.
@@ -637,18 +706,21 @@ func (r *fleetRun) sudo(t target, p probe) (string, error) {
 		r.f.say("[%s] note: no passwordless sudo; the dry run runs unprivileged\n", t.label)
 		return "", nil
 	}
-	return "", errors.New("the remote user is not root and sudo asks for a password; ssh in as root, or allow this user passwordless sudo (commands run without a terminal)")
+	return "", errNoSudo
 }
 
 // payload returns the config to upload and any extra files (name → data).
-func (r *fleetRun) payload(t target, tmp string) ([]byte, map[string][]byte, error) {
-	sharer := r.share && t.pos != r.familyIdx && t.Setup.Family.Mode == "generate"
+func (r *fleetRun) payload(t target, p probe) ([]byte, map[string][]byte, error) {
+	generating := t.Setup.Family.Mode == "generate"
+	familyHost := t.pos == r.familyHost.pos
 	var k localKey
 	switch {
-	case sharer && r.opt.DryRun:
-		r.f.say("[%s] dry run: the real run imports the family key from %s; this dry run uses the config as is\n", t.label, r.targets[r.familyIdx].Address)
+	case generating && p.familyKey == "yes" && (familyHost || r.opt.DryRun):
+		return r.installedKey(t)
+	case generating && !familyHost && r.opt.DryRun:
+		r.f.say("[%s] dry run: the real run imports the family key from %s; this dry run uses the config as is\n", t.label, r.familyHost.Address)
 		return t.Config, nil, nil
-	case sharer:
+	case generating && !familyHost:
 		k = localKey{key: r.key, keyFile: r.keyFile, id: r.id}
 	case t.Setup.Family.Mode == "import":
 		k = r.local[t.Setup.Family.ImportKey]
@@ -657,7 +729,7 @@ func (r *fleetRun) payload(t target, tmp string) ([]byte, map[string][]byte, err
 	}
 	d := t.Setup
 	d.Family.Mode = "import"
-	d.Family.ImportKey = path.Join(tmp, k.keyFile)
+	d.Family.ImportKey = path.Join(p.tmp, k.keyFile)
 	d.Family.FamilyID = k.id
 	cfg, err := d.Marshal()
 	if err != nil {
@@ -668,6 +740,25 @@ func (r *fleetRun) payload(t target, tmp string) ([]byte, map[string][]byte, err
 		strings.TrimSuffix(k.keyFile, secretSuffix) + publicSuffix: []byte(k.id + "\n"),
 	}
 	return cfg, files, nil
+}
+
+// installedKey is the payload for a relay that already has the family key:
+// it imports the key from its own key directory, because "generate" never
+// touches an existing key and refuses.
+func (r *fleetRun) installedKey(t target) ([]byte, map[string][]byte, error) {
+	k, err := r.keyPath(t)
+	if err != nil {
+		return nil, nil, err
+	}
+	note := "keeping it"
+	if t.pos != r.familyHost.pos {
+		note = "the real run checks that it is the one from " + r.familyHost.Address
+	}
+	r.f.say("[%s] the family key %s is already installed; %s\n", t.label, r.keyFile, note)
+	d := t.Setup
+	d.Family.Mode, d.Family.ImportKey, d.Family.FamilyID = "import", k, ""
+	cfg, err := d.Marshal()
+	return cfg, nil, err
 }
 
 // upload stages the binary, config and files locally and copies them into
@@ -717,21 +808,18 @@ chmod 0700 "$tmp/` + binaryName + `"
 ` + cmd
 }
 
-// fetchKey copies the generated family key and FamilyId from the family
-// host. The output carries the secret key, so it is never printed.
-func (r *fleetRun) fetchKey(ctx context.Context, t target, sudo string) error {
+// fetchKey copies the family key from the family host. The output carries
+// the secret key, so it is never printed. The FamilyId is derived from the
+// key: one installed by hand often has no NAME.public_family_id.
+func (r *fleetRun) fetchKey(ctx context.Context, t target) error {
 	dest := t.Address
-	keyDir, err := keyDirFor(t.Instance)
+	keyPath, err := r.keyPath(t)
 	if err != nil {
 		return err
 	}
-	name := strings.TrimSuffix(r.keyFile, secretSuffix)
-	script := "k=" + ShellQuote(path.Join(keyDir, r.keyFile)) + `
-i=` + ShellQuote(path.Join(keyDir, name+publicSuffix)) + `
-echo TRS-KEY-BEGIN
-` + sudo + `base64 -- "$k"
-echo TRS-KEY-END
-printf 'TRS-ID %s\n' "$(` + sudo + `cat -- "$i")"`
+	script := asRoot + `echo TRS-KEY-BEGIN
+$s base64 -- ` + ShellQuote(keyPath) + `
+echo TRS-KEY-END`
 	res, err := r.f.Host.Run(ctx, r.f.ssh(dest, script, false))
 	if err != nil {
 		var exit *host.ExitError
@@ -742,7 +830,6 @@ printf 'TRS-ID %s\n' "$(` + sudo + `cat -- "$i")"`
 	}
 	var b64 strings.Builder
 	inKey := false
-	id := ""
 	for _, line := range strings.Split(res.Output, "\n") {
 		line = strings.TrimSpace(line)
 		switch {
@@ -752,16 +839,12 @@ printf 'TRS-ID %s\n' "$(` + sudo + `cat -- "$i")"`
 			inKey = false
 		case inKey:
 			b64.WriteString(line)
-		case strings.HasPrefix(line, "TRS-ID "):
-			id = strings.TrimSpace(strings.TrimPrefix(line, "TRS-ID "))
 		}
 	}
 	key, err := base64.StdEncoding.DecodeString(b64.String())
-	if err != nil || !family.ValidKey(key) {
-		return fmt.Errorf("%s did not return a valid family key from %s", dest, path.Join(keyDir, r.keyFile))
-	}
-	if !family.ValidID(id) {
-		return fmt.Errorf("%s did not return a valid FamilyId", dest)
+	id := family.IDFromSecret(key)
+	if err != nil || id == "" {
+		return fmt.Errorf("%s did not return a valid family key from %s", dest, keyPath)
 	}
 	dir := filepath.Join(r.work, "family")
 	if err := os.Mkdir(dir, 0o700); err != nil {
@@ -772,6 +855,12 @@ printf 'TRS-ID %s\n' "$(` + sudo + `cat -- "$i")"`
 	}
 	r.key, r.id = key, id
 	return nil
+}
+
+// keyPath is where t has the fleet's family key once it is in the family.
+func (r *fleetRun) keyPath(t target) (string, error) {
+	dir, err := keyDirFor(t.Instance)
+	return path.Join(dir, r.keyFile), err
 }
 
 // keyDirFor is where apply installs a relay's family keys (plan.familyStep):

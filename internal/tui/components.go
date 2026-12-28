@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"charm.land/lipgloss/v2"
+
+	"github.com/ljkx/tor-relay-setup/internal/status"
 )
 
 // Icons used across screens. They are plain Unicode so they survive any
@@ -20,14 +22,16 @@ const (
 	iconInfo    = "·"
 )
 
-// header renders the top bar: brand, version, context on the right.
-func header(t Theme, width int, version, right string) string {
+// header renders the top bar: brand, version, and on the right the first of
+// the given texts that fits.
+func header(t Theme, width int, version string, right ...string) string {
 	left := t.Brand.Render("◆ tor-relay-setup") + " " + t.BrandTag.Render(version)
-	gap := width - lipgloss.Width(left) - lipgloss.Width(right) - 2
-	if gap < 1 {
-		return " " + left
+	for _, r := range right {
+		if gap := width - lipgloss.Width(left) - lipgloss.Width(r) - 2; r != "" && gap >= 1 {
+			return " " + left + strings.Repeat(" ", gap) + t.Subtle.Render(r) + " "
+		}
 	}
-	return " " + left + strings.Repeat(" ", gap) + t.Subtle.Render(right) + " "
+	return " " + left
 }
 
 // rule renders a thin horizontal separator.
@@ -138,6 +142,46 @@ func statusIcon(t Theme, ok bool, warn bool) string {
 	default:
 		return t.BadText.Render(iconFail)
 	}
+}
+
+// reachCell says whether the ORPort is reachable from outside. A failure comes
+// first: one failed address family is enough for tor to publish no descriptor
+// (status.ReachabilityVerdict).
+func reachCell(t Theme, r status.Report) string {
+	verdict, _ := r.ReachabilityVerdict()
+	switch test := r.Reachability; {
+	case verdict == status.ReachNo && test.FailedFamily != "":
+		return statusIcon(t, false, false) + " not reachable over " + test.FailedFamily
+	case verdict == status.ReachNo:
+		return statusIcon(t, false, false) + " not reachable from outside"
+	case test.IPv4 && test.IPv6:
+		return statusIcon(t, true, false) + " reachable (IPv4 + IPv6)"
+	case test.IPv4:
+		return statusIcon(t, true, false) + " reachable"
+	case verdict == status.ReachYes:
+		return statusIcon(t, true, false) + " reachable (in consensus)"
+	}
+	return t.Subtle.Render("not tested since startup")
+}
+
+// serviceCell shows the state of a relay's tor unit; running is the text for
+// an active one.
+func serviceCell(t Theme, r status.Report, running string) string {
+	if r.Service.Settling {
+		return statusIcon(t, false, true) + " starting or stopping"
+	}
+	return statusIcon(t, r.Service.Active, false) + " " + running
+}
+
+// torVersion is the version of the installed tor, or why there is none.
+func torVersion(r status.Report) string {
+	switch {
+	case r.Tor.Version != "":
+		return r.Tor.Version
+	case r.Tor.TimedOut:
+		return "no answer"
+	}
+	return "not installed"
 }
 
 // sparkBlocks are the eight bar heights of a sparkline.

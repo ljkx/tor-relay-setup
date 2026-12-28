@@ -41,4 +41,4 @@
                                    │ 30 days     ▆▇▇████▇▇▆▆▅▄▄▄▄▄▅▅▆▇▇████▇▇▆▆                                      │
                                    │             in 14.0 TB · out 14.0 TB                                            │
                                    ╰─────────────────────────────────────────────────────────────────────────────────╯
- ↑/↓ select  ·  enter run  ·  r refresh  ·  q quit
+ pgup/pgdn scroll  ·  ↑/↓ select  ·  enter run  ·  r refresh  ·  q quit

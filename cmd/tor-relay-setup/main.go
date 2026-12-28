@@ -270,11 +270,13 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 2
 	}
+	onlySet := false
+	fs.Visit(func(f *flag.Flag) { onlySet = onlySet || f.Name == "only" })
 	_, rolling := remote.ParseAction(sub)
 	remoteApply := cmd == "apply" && (len(hosts) > 0 || *inventory != "")
 	if msg := checkFlagUse(cmd, sub, flagUse{
 		hosts: len(hosts) > 0, inventory: *inventory != "", config: *cfgPath != "", parallel: *parallel,
-		only: *only != "", keepGoing: *keepGoing, remoteApply: remoteApply, rolling: rolling,
+		only: onlySet, onlyEmpty: onlySet && len(splitList(*only)) == 0, keepGoing: *keepGoing, remoteApply: remoteApply, rolling: rolling,
 		instance: *instanceName != "", all: *all, check: *check,
 		removeMaster: *removeMaster, renewFlags: *masterDir != "" || *fromDir != "" || *lifetime != "",
 		demo: *demo, stdin: *readStdin, format: *format != "" || *asJSON, serveAction: serveAction, serveUser: serveUser,
@@ -507,12 +509,15 @@ func statusInstances(h host.Host, req statusRequest) []relay.Instance {
 // its Tor Metrics lookup.
 // loadMetrics adds tor's load counters (one MetricsPort scrape per running
 // relay), the accounting budget and Relay Search's overload mark to the
-// Prometheus output. Overload gauges that need two samples are left to
-// Prometheus (increase() over the *_total series) and to alert.
+// Prometheus output. One run knows no earlier sample, so whether a counter
+// rose is left to Prometheus (increase() over the *_total series) and to alert.
 func loadMetrics(ctx context.Context, h host.Host, insts []relay.Instance, reports []status.Report) []status.LoadMetrics {
 	out := make([]status.LoadMetrics, len(reports))
 	for i, r := range reports {
 		m := status.LoadMetrics{Instance: r.Instance, MetricsPort: r.Relay.MetricsPort != "", Directory: r.Directory}
+		if b := r.BridgeDirectory; b != nil {
+			m.Directory = &onionoo.Relay{OverloadGeneral: b.OverloadGeneral()}
+		}
 		if m.MetricsPort && r.Service.Active {
 			if s, err := metrics.Scrape(ctx, nil, r.Relay.MetricsPort); err == nil {
 				m.Sample = &s
@@ -628,6 +633,7 @@ func applyRemote(opt remote.Options, stdout io.Writer) error {
 // flagUse is what checkFlagUse needs to know about the command line.
 type flagUse struct {
 	hosts, inventory, config, only, keepGoing bool
+	onlyEmpty                                 bool // --only without a name
 	parallel                                  int
 	remoteApply, rolling                      bool
 	instance, all, check                      bool
@@ -653,6 +659,8 @@ func checkFlagUse(cmd, sub string, u flagUse) string {
 		return "--parallel must be 1–64"
 	case u.only && !u.remoteApply && cmd != "fleet":
 		return "--only needs apply --inventory, apply --host, or fleet"
+	case u.onlyEmpty:
+		return "--only is empty: name at least one relay, or leave it out to select the whole fleet"
 	case u.keepGoing && !u.remoteApply && !u.rolling:
 		return "--keep-going needs --host, --inventory, or a rolling fleet action"
 	case cmd == "fleet" && sub != "" && sub != "status" && sub != "serve" && !u.rolling:
@@ -836,6 +844,11 @@ type uninstallOptions struct {
 
 func uninstall(ctx context.Context, h host.Host, opt uninstallOptions) error {
 	stdout := opt.Out
+	// fleet serve runs this program too, and monitor uninstall needs both it
+	// and the state removed below.
+	if _, err := h.Stat(monitor.FleetUnitPath); err == nil {
+		return fmt.Errorf("the monitoring stack on this server runs this program (%s); remove it first: sudo tor-relay-setup monitor uninstall", monitor.FleetUnitPath)
+	}
 	// The alert timer runs this program; remove it before the program goes.
 	if _, err := h.Stat(alert.TimerPath); err == nil {
 		if err := alert.Uninstall(ctx, h, stdout); err != nil {

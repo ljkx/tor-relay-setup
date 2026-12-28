@@ -18,6 +18,7 @@ import (
 
 	"github.com/ljkx/tor-relay-setup/internal/host"
 	"github.com/ljkx/tor-relay-setup/internal/plan"
+	"github.com/ljkx/tor-relay-setup/internal/serve"
 	"github.com/ljkx/tor-relay-setup/internal/system"
 )
 
@@ -497,7 +498,7 @@ func TestInstallOnFreshServer(t *testing.T) {
 func TestInstallKeepsOperatorServeSettings(t *testing.T) {
 	s := newFakeServer()
 	f := noble()
-	s.Files[ServeConfigPath] = []byte("listen = \"0.0.0.0:9850\"\nprivacy = true\n\n[[users]]\nname = \"alice\"\n")
+	s.Files[ServeConfigPath] = []byte("listen = \"0.0.0.0:9850\"\nprivacy = true\n\n[[users]]\nname = \"alice\"\nhash = \"" + testHash + "\"\n")
 	runInstall(t, s, f, Options{})
 	got := string(s.Files[ServeConfigPath])
 	if !strings.Contains(got, `listen = "127.0.0.1:9850"`) || !strings.Contains(got, "privacy = true") || !strings.Contains(got, "name = \"alice\"") || strings.Contains(got, "probe_interval") {
@@ -505,6 +506,314 @@ func TestInstallKeepsOperatorServeSettings(t *testing.T) {
 	}
 	if _, ok := s.Files[ServeConfigPath+".bak.test"]; !ok {
 		t.Error("no backup of serve.toml")
+	}
+}
+
+// testHash has the form of an argon2id hash; it matches no password.
+const testHash = "$argon2id$v=19$m=19456,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+
+// fleet serve runs as MonitorUser and must be able to read serve.toml after
+// root has added a login, or it does not start again.
+func TestServeConfigStaysReadableForTheService(t *testing.T) {
+	s := newFakeServer()
+	runInstall(t, s, noble(), Options{})
+	data, err := serve.ReadConfigFile(s, ServeConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data, err = serve.SetUser(data, "alice", testHash); err != nil {
+		t.Fatal(err)
+	}
+	if err := serve.WriteConfig(s, ServeConfigPath, data); err != nil {
+		t.Fatal(err)
+	}
+	if o := s.Owners[ServeConfigPath]; o != MonitorUser {
+		t.Errorf("fleet serve passwd left the file to %q", o)
+	}
+
+	// Up to v3.3.4 it went to root. Installing again repairs that, although
+	// the content is already right.
+	s.Owners[ServeConfigPath] = ""
+	runInstall(t, s, noble(), Options{})
+	if o := s.Owners[ServeConfigPath]; o != MonitorUser {
+		t.Errorf("monitor install left the file to %q", o)
+	}
+}
+
+// The managed keys cannot be set in every serve.toml. Nothing may change
+// before the operator has fixed it.
+func TestInstallRefusesServeConfigItCannotManage(t *testing.T) {
+	for name, tt := range map[string]struct{ old, want string }{
+		"value over several lines": {"trusted_proxies = [\n  \"127.0.0.1\",\n  \"10.0.0.2\",\n]\n", "each on one line"},
+		"own certificate":          {"listen = \"0.0.0.0:9850\"\ntls_cert = \"/etc/c.pem\"\ntls_key = \"/etc/k.pem\"\n", "remove the tls_* and acme_* keys"},
+		"Let's Encrypt":            {"listen = \"0.0.0.0:443\"\nacme_domains = [\"fleet.example.org\"]\n", "remove the tls_* and acme_* keys"},
+	} {
+		if _, err := serve.Parse([]byte(tt.old)); err != nil {
+			t.Fatalf("%s: the file itself must be valid: %v", name, err)
+		}
+		s := newFakeServer()
+		s.Files[ServeConfigPath] = []byte(tt.old)
+		_, _, err := tryInstall(t, s, noble(), Options{}, nil)
+		if err == nil || !strings.Contains(err.Error(), ServeConfigPath) || !strings.Contains(err.Error(), tt.want) {
+			t.Errorf("%s: err = %v", name, err)
+		}
+		if string(s.Files[ServeConfigPath]) != tt.old || len(s.Files) != 1 || s.Ran("apt-get") {
+			t.Errorf("%s: changed something before refusing: %q", name, s.CommandLines())
+		}
+	}
+}
+
+// failOnce makes the first command that contains sub fail, after hook.
+func (s *fakeServer) failOnce(sub string, hook func()) {
+	next, done := s.Handler, false
+	s.Handler = func(c host.Command) (host.Result, error) {
+		if !done && strings.Contains(c.String(), sub) {
+			done = true
+			if hook != nil {
+				hook()
+			}
+			return host.Result{}, errors.New("killed")
+		}
+		return next(c)
+	}
+}
+
+// grafana cli creates the database with Grafana's default password before it
+// sets the new one. When it dies in between, the next run must set one.
+func TestInterruptedAdminPasswordIsSetNextTime(t *testing.T) {
+	s := newFakeServer()
+	s.failOnce("reset-admin-password", func() { s.Files[GrafanaDB] = []byte("admin/admin") })
+	if _, _, err := tryInstall(t, s, noble(), Options{}, nil); err == nil {
+		t.Fatal("the first run did not fail")
+	}
+	if s.Files[AdminPasswordPath] != nil {
+		t.Error("stored a password Grafana does not have")
+	}
+	// A run that stops even earlier must not hide that.
+	s.failOnce("install prometheus", nil)
+	if _, _, err := tryInstall(t, s, noble(), Options{}, nil); err == nil {
+		t.Fatal("the second run did not fail")
+	}
+	in, _ := runInstall(t, s, noble(), Options{})
+	if pw := string(s.Files[AdminPasswordPath]); in.Password == "" || pw != in.Password+"\n" || string(s.stdin["grafana"]) != pw {
+		t.Errorf("password %q, stored %q, given to Grafana %q", in.Password, pw, s.stdin["grafana"])
+	}
+}
+
+// v3.3.4 stored the password first and recorded nothing until the end.
+func TestPasswordFileOfAnUnfinishedInstallIsApplied(t *testing.T) {
+	s := newFakeServer()
+	const stored = "0123456789abcdef0123456789abcdef\n"
+	s.Files[AdminPasswordPath], s.Files[GrafanaDB] = []byte(stored), []byte("admin/admin")
+	// The first try fails before Grafana, which must not end the repair.
+	s.failOnce("install prometheus", nil)
+	if _, _, err := tryInstall(t, s, noble(), Options{}, nil); err == nil {
+		t.Fatal("the first run did not fail")
+	}
+	runInstall(t, s, noble(), Options{})
+	if string(s.stdin["grafana"]) != stored || string(s.Files[AdminPasswordPath]) != stored {
+		t.Errorf("given to Grafana %q, stored %q", s.stdin["grafana"], s.Files[AdminPasswordPath])
+	}
+}
+
+// fullDisk cannot store the administrator password.
+type fullDisk struct{ *fakeServer }
+
+func (h fullDisk) WriteFile(p string, data []byte, o host.FileOptions) (host.Change, error) {
+	if p == AdminPasswordPath {
+		return host.Change{}, errors.New("no space left on device")
+	}
+	return h.fakeServer.WriteFile(p, data, o)
+}
+
+func TestUnstoredAdminPasswordIsReported(t *testing.T) {
+	in, err := NewInstall(Options{Domain: "g.example.org", Executable: "/usr/local/bin/tor-relay-setup"}, noble())
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := &plan.Env{Host: fullDisk{newFakeServer()}, Facts: noble(), Now: time.Now}
+	err = plan.Run(context.Background(), []plan.Step{in.grafanaStep()}, env, func(plan.Event) {})
+	if err == nil || !strings.Contains(err.Error(), "run monitor install again to replace it") || in.Password != "" {
+		t.Errorf("err = %v, password %q", err, in.Password)
+	}
+}
+
+func TestInstallStartsCaddyAgain(t *testing.T) {
+	s := newFakeServer()
+	next := s.Handler
+	s.Handler = func(c host.Command) (host.Result, error) {
+		if c.Name == "systemctl" && c.Args[0] == "disable" {
+			delete(s.active, c.Args[len(c.Args)-1])
+		}
+		return next(c)
+	}
+	// nginx holds port 80 at first, so Caddy cannot start.
+	s.failOnce("reload-or-restart caddy", nil)
+	if _, _, err := tryInstall(t, s, noble(), Options{}, nil); err == nil {
+		t.Fatal("the first run did not fail")
+	}
+	runInstall(t, s, noble(), Options{})
+	if !s.active["caddy"] {
+		t.Error("caddy not started after a failed start")
+	}
+	st, _ := ReadState(s)
+	if err := plan.Run(context.Background(), UninstallSteps(st, false), &plan.Env{Host: s, Now: time.Now}, func(plan.Event) {}); err != nil {
+		t.Fatal(err)
+	}
+	if s.active["caddy"] {
+		t.Fatal("uninstall did not stop caddy")
+	}
+	runInstall(t, s, noble(), Options{})
+	if !s.active["caddy"] {
+		t.Error("caddy not started after monitor uninstall")
+	}
+	// While it runs with this configuration, it is left alone.
+	n := len(s.Commands)
+	runInstall(t, s, noble(), Options{})
+	if strings.Contains(strings.Join(s.CommandLines()[n:], "\n"), "reload-or-restart") {
+		t.Error("reloaded caddy without a change")
+	}
+}
+
+func TestKeepRecordedOptions(t *testing.T) {
+	public := State{Mode: ModePublic, Domain: "g.example.org", Email: "ops@example.org", AdminUser: "boss", Inventory: "/srv/fleet.toml"}
+	local := State{Mode: ModeLocal, AdminUser: "boss", Inventory: "/srv/fleet.toml"}
+	// The command passes the default fleet path when the flag is not given.
+	given := Options{FleetPath: DefaultFleetPath}
+	for name, tt := range map[string]struct {
+		prev State
+		o    Options
+		set  []string
+		want Options
+	}{
+		"first install": {State{}, Options{Domain: "g.example.org", FleetPath: DefaultFleetPath}, []string{"domain"},
+			Options{Domain: "g.example.org", FleetPath: DefaultFleetPath}},
+		"no flags": {public, given, nil,
+			Options{Domain: "g.example.org", Email: "ops@example.org", AdminUser: "boss", Inventory: "/srv/fleet.toml"}},
+		"flags win": {public, Options{Domain: "new.example.org", FleetPath: "/fleet", AdminUser: "chief"}, []string{"domain", "fleet-path", "admin-user", "email", "inventory"},
+			Options{Domain: "new.example.org", FleetPath: "/fleet", AdminUser: "chief"}},
+		"local again":     {local, Options{Local: true}, nil, Options{Local: true, AdminUser: "boss", Inventory: "/srv/fleet.toml"}},
+		"public to local": {public, Options{Local: true}, []string{"local"}, Options{Local: true, AdminUser: "boss", Inventory: "/srv/fleet.toml"}},
+		// The local record says nothing about a public fleet UI.
+		"local to public": {local, Options{Domain: "g.example.org", FleetPath: DefaultFleetPath}, []string{"domain"},
+			Options{Domain: "g.example.org", FleetPath: DefaultFleetPath, AdminUser: "boss", Inventory: "/srv/fleet.toml"}},
+	} {
+		set := map[string]bool{}
+		for _, f := range tt.set {
+			set[f] = true
+		}
+		if tt.o.KeepRecorded(tt.prev, set); tt.o != tt.want {
+			t.Errorf("%s:\n got %+v\nwant %+v", name, tt.o, tt.want)
+		}
+	}
+}
+
+// What an install records is what KeepRecorded reads back.
+func TestInstallRecordsItsOptions(t *testing.T) {
+	s := newFakeServer()
+	want := Options{Domain: "g.example.org", Email: "ops@example.org", AdminUser: "boss", Inventory: "/srv/fleet.toml", Executable: "/usr/local/bin/tor-relay-setup"}
+	runInstall(t, s, noble(), want)
+	st, err := ReadState(s)
+	if err != nil || st.Unfinished {
+		t.Fatalf("state %+v %v", st, err)
+	}
+	got := Options{FleetPath: DefaultFleetPath, Executable: want.Executable}
+	if got.KeepRecorded(st, nil); got != want {
+		t.Errorf("got %+v, want %+v", got, want)
+	}
+}
+
+func TestDamagedStateIsAnError(t *testing.T) {
+	s := newFakeServer()
+	s.Files[StatePath] = []byte(`{"domain":"g.exam`)
+	if st, err := ReadState(s); err == nil || !strings.Contains(err.Error(), StatePath) || st.Installed() {
+		t.Errorf("state %+v, err %v", st, err)
+	}
+}
+
+// A run that fails after apt has added packages; --purge must still know
+// them once a later run, which finds them installed, has finished.
+func TestFailedInstallRecordsWhatItAdded(t *testing.T) {
+	s := newFakeServer()
+	installed := map[string]bool{"openssh-client": true}
+	next := s.Handler
+	s.Handler = func(c host.Command) (host.Result, error) {
+		switch {
+		case c.Name == "dpkg-query" && installed[c.Args[len(c.Args)-1]]:
+			return host.Result{Output: "install ok installed"}, nil
+		case c.Name == "apt-get" && slices.Contains(c.Args, "install"):
+			for _, p := range c.Args[slices.Index(c.Args, "install")+1:] {
+				installed[p] = true
+			}
+		}
+		return next(c)
+	}
+	f := noble()
+	f.Codename = "jammy" // with Caddy's own repository
+	s.failOnce("useradd", nil)
+	if _, _, err := tryInstall(t, s, f, Options{}, nil); err == nil {
+		t.Fatal("the first run did not fail")
+	}
+	check := func(when string, unfinished bool) {
+		t.Helper()
+		st, err := ReadState(s)
+		if err != nil || !st.Installed() || st.Unfinished != unfinished ||
+			!slices.Equal(st.NewPackages, []string{"caddy", "grafana", "prometheus", "ufw"}) ||
+			!slices.Equal(st.Repos, []string{CaddyRepo.SourcesPath, GrafanaRepo.SourcesPath}) {
+			t.Errorf("%s: state %+v %v", when, st, err)
+		}
+	}
+	check("after the failed run", true)
+	runInstall(t, s, f, Options{})
+	check("after the next run", false)
+}
+
+// A switch that fails halfway is tried again in full: the record keeps the
+// public setup until Caddy is retired.
+func TestFailedSwitchToLocalKeepsThePublicRecord(t *testing.T) {
+	s := newFakeServer()
+	runInstall(t, s, noble(), Options{})
+	s.failOnce("install prometheus", nil)
+	if _, _, err := tryInstall(t, s, noble(), Options{Local: true}, nil); err == nil {
+		t.Fatal("the switch did not fail")
+	}
+	if st, _ := ReadState(s); st.Local() || st.Domain != "grafana.example.org" {
+		t.Fatalf("state %+v", st)
+	}
+	runInstallEnv(t, s, noble(), Options{Local: true}, nil)
+	if !s.Ran("systemctl disable --now caddy") {
+		t.Error("caddy still publishes Grafana")
+	}
+}
+
+// nft adds the same rule again each time.
+func TestInstallAddsNFTablesRulesOnce(t *testing.T) {
+	s := newFakeServer()
+	var chain []string
+	next := s.Handler
+	s.Handler = func(c host.Command) (host.Result, error) {
+		if c.Name == "nft" && c.Args[0] == "list" {
+			return host.Result{Output: strings.Join(chain, "\n")}, nil
+		}
+		if c.Name == "nft" {
+			chain = append(chain, strings.Join(c.Args[5:], " "))
+		}
+		return next(c)
+	}
+	f := noble()
+	f.Firewall = system.Firewall{Kind: system.KindNFTables, Active: true, Detail: system.DetailNFTChainFound}
+	_, rec := runInstall(t, s, f, Options{})
+	if len(chain) != 2 || !hasNote(rec, "A reboot drops this nftables rule", "tcp dport 443 accept") {
+		t.Errorf("rules %q, notes %q", chain, rec.notes)
+	}
+	var saved []string
+	for _, p := range publicPorts() {
+		saved = append(saved, system.NFTRule(p))
+	}
+	s.Files[system.NFTablesConf] = []byte(strings.Join(saved, "\n"))
+	_, rec = runInstall(t, s, f, Options{})
+	if len(chain) != 2 || hasNote(rec, "A reboot drops this nftables rule") {
+		t.Errorf("second run: rules %q, notes %q", chain, rec.notes)
 	}
 }
 
@@ -597,6 +906,77 @@ func TestUninstall(t *testing.T) {
 	}
 }
 
+// Prometheus and Grafana may have been on the server before, so --purge
+// deletes their data only with a record that this tool installed them.
+func TestPurgeRemovesOnlyWhatIsRecorded(t *testing.T) {
+	const history = "/var/lib/prometheus/metrics2/01ABC/index"
+	all := []string{history, GrafanaDB, AdminPasswordPath, GrafanaRepo.SourcesPath, GrafanaRepo.KeyringPath, CaddyRepo.SourcesPath, CaddyRepo.KeyringPath}
+	for name, tt := range map[string]struct {
+		state string // as v3.3.4 writes it
+		kept  []string
+		plan  []string
+	}{
+		"everything is ours": {
+			`{"version":"v3.3.4","mode":"public","domain":"g.example.org","new_packages":["caddy","grafana","prometheus"],"repos":["` + GrafanaRepo.SourcesPath + `","` + CaddyRepo.SourcesPath + `"]}`,
+			nil, []string{"Delete Grafana's database", "Delete Prometheus's metrics history", "Delete the Caddy apt source"},
+		},
+		"Prometheus was there before": {
+			`{"version":"v3.3.4","mode":"public","domain":"g.example.org","new_packages":["caddy","grafana"],"repos":["` + GrafanaRepo.SourcesPath + `"]}`,
+			[]string{history, CaddyRepo.SourcesPath, CaddyRepo.KeyringPath}, []string{"Keep Prometheus and its metrics history"},
+		},
+		"no record of packages or sources": {
+			`{"domain":"g.example.org"}`,
+			all, []string{"Keep Grafana, its database and " + AdminPasswordPath, "Keep Prometheus and its metrics history"},
+		},
+	} {
+		s := newFakeServer()
+		s.Files[StatePath], s.Files[ServeConfigPath] = []byte(tt.state), []byte("x")
+		for _, p := range all {
+			s.Files[p] = []byte("data")
+		}
+		s.Dirs["/var/lib/grafana"], s.Dirs["/var/lib/prometheus/metrics2"] = true, true
+		st, err := ReadState(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		steps := UninstallSteps(st, true)
+		if err := plan.Run(context.Background(), steps, &plan.Env{Host: s, Now: time.Now}, func(plan.Event) {}); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		for _, p := range all {
+			if kept := s.Files[p] != nil; kept != slices.Contains(tt.kept, p) {
+				t.Errorf("%s: %s kept = %v", name, p, kept)
+			}
+		}
+		if s.Files[ServeConfigPath] != nil || s.Files[StatePath] != nil {
+			t.Errorf("%s: kept serve.toml or the state file", name)
+		}
+		changes := strings.Join(plan.Changes(steps), "\n")
+		for _, want := range tt.plan {
+			if !strings.Contains(changes, want) {
+				t.Errorf("%s: the review lacks %q:\n%s", name, want, changes)
+			}
+		}
+	}
+}
+
+// The state file goes last: without it, uninstall refuses to run again.
+func TestFailedPurgeCanBeRepeated(t *testing.T) {
+	s := newFakeServer()
+	runInstall(t, s, noble(), Options{})
+	st, _ := ReadState(s)
+	purge := func() error {
+		return plan.Run(context.Background(), UninstallSteps(st, true), &plan.Env{Host: s, Now: time.Now}, func(plan.Event) {})
+	}
+	s.failOnce("userdel", nil)
+	if err := purge(); err == nil || s.Files[StatePath] == nil {
+		t.Fatalf("err = %v, state %q", err, s.Files[StatePath])
+	}
+	if err := purge(); err != nil || s.Files[StatePath] != nil {
+		t.Errorf("err = %v, state %q", err, s.Files[StatePath])
+	}
+}
+
 // --- relay side: fleet authorize ---
 
 const testKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOu1fnVr0bHb0nbiU0pWj2uy8W5H8UuK4u3Dd3s4xR9a tor-relay-monitor@mgmt"
@@ -636,6 +1016,7 @@ func TestAuthorizeFiles(t *testing.T) {
 	for _, bad := range []AuthorizeOptions{
 		{Binary: "/usr/local/bin/tor-relay-setup"},
 		{Keys: []string{testKey}, From: []string{"relay.example.org"}, Binary: "/usr/local/bin/tor-relay-setup"},
+		{Keys: []string{testKey}, From: []string{"2001:db8::1/64"}, Binary: "/usr/local/bin/tor-relay-setup"},
 		{Keys: []string{testKey}, Binary: "tor-relay-setup"},
 		{Keys: []string{testKey}, Binary: "/opt/my tools/tor-relay-setup"},
 		{Keys: []string{testKey}, Binary: "/usr/bin/x", Name: "a b"},
@@ -643,6 +1024,16 @@ func TestAuthorizeFiles(t *testing.T) {
 		if err := bad.Normalize(); err == nil {
 			t.Errorf("accepted %+v", bad)
 		}
+	}
+}
+
+// sshd refuses a key whose from= has host bits set, so the monitoring server
+// would be locked out.
+func TestAuthorizeRefusesHostBits(t *testing.T) {
+	o := AuthorizeOptions{Keys: []string{testKey}, From: []string{"203.0.113.5/24"}, Binary: "/usr/local/bin/tor-relay-setup"}
+	err := o.Normalize()
+	if err == nil || !strings.Contains(err.Error(), "use 203.0.113.5 for that one address or 203.0.113.0/24 for the whole network") {
+		t.Errorf("err = %v", err)
 	}
 }
 
@@ -743,6 +1134,22 @@ func TestSSHDWarnings(t *testing.T) {
 	sshdWarnings(context.Background(), s, reporterFunc(rec.events))
 	if len(rec.notes) != 2 {
 		t.Errorf("notes %q", rec.notes)
+	}
+
+	// sshd -T has one line per user and group.
+	for out, want := range map[string]int{
+		"allowusers admin\nallowusers " + ProbeUser + "\nallowusers backup\n": 0,
+		"allowusers admin\nallowusers " + ProbeUser + "@203.0.113.5\n":        0,
+		"allowgroups sudo\nallowgroups " + ProbeUser + "\n":                   0,
+		"allowusers admin\nallowusers backup\n":                               1,
+		"allowgroups sudo\nallowgroups adm\n":                                 1,
+	} {
+		s.Handler = func(host.Command) (host.Result, error) { return host.Result{Output: out}, nil }
+		var rec recorder
+		sshdWarnings(context.Background(), s, reporterFunc(rec.events))
+		if len(rec.notes) != want {
+			t.Errorf("%q: notes %q, want %d", out, rec.notes, want)
+		}
 	}
 }
 

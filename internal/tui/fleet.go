@@ -15,7 +15,6 @@ import (
 	"github.com/ljkx/tor-relay-setup/internal/fleet"
 	"github.com/ljkx/tor-relay-setup/internal/host"
 	"github.com/ljkx/tor-relay-setup/internal/onionoo"
-	"github.com/ljkx/tor-relay-setup/internal/status"
 )
 
 // FleetOptions configures the fleet dashboard.
@@ -109,6 +108,8 @@ type fleetView struct {
 	cursor    int
 	offset    int
 	detail    bool
+	// The relay under the cursor, which new data may move to another row.
+	address, instance string
 }
 
 func newFleetView(opt FleetOptions) *fleetView {
@@ -327,6 +328,8 @@ func (v *fleetView) update(a *App, msg tea.Msg) (screen, tea.Cmd) {
 		return v.filterKey(key)
 	}
 	rows := v.rows()
+	v.follow(rows)
+	defer func() { v.remember(v.rows()) }()
 	if v.detail {
 		switch key.String() {
 		case "esc", "enter", "backspace", "q":
@@ -379,6 +382,25 @@ func (v *fleetView) update(a *App, msg tea.Msg) (screen, tea.Cmd) {
 	return v, nil
 }
 
+func (v *fleetView) scrolls() {}
+
+// remember notes which relay the cursor is on.
+func (v *fleetView) remember(rows []*fleet.Relay) {
+	if v.cursor >= 0 && v.cursor < len(rows) {
+		v.address, v.instance = rows[v.cursor].Address, rows[v.cursor].Instance
+	}
+}
+
+// follow moves the cursor to the remembered relay.
+func (v *fleetView) follow(rows []*fleet.Relay) {
+	i := slices.IndexFunc(rows, func(r *fleet.Relay) bool { return r.Address == v.address && r.Instance == v.instance })
+	if i < 0 {
+		v.detail = v.detail && v.address == ""
+		i = clamp(v.cursor, 0, max(len(rows)-1, 0))
+	}
+	v.cursor = i
+}
+
 // filterKey edits the filter while "/" is active.
 func (v *fleetView) filterKey(key tea.KeyPressMsg) (screen, tea.Cmd) {
 	switch key.String() {
@@ -396,6 +418,7 @@ func (v *fleetView) filterKey(key tea.KeyPressMsg) (screen, tea.Cmd) {
 		}
 	}
 	v.cursor, v.offset = 0, 0
+	v.address, v.instance = "", ""
 	return v, nil
 }
 
@@ -462,7 +485,7 @@ func (v *fleetView) chromeHeight(a *App) int {
 func (v *fleetView) view(a *App) string {
 	w := a.contentWidth()
 	rows := v.rows()
-	v.cursor = clamp(v.cursor, 0, max(len(rows)-1, 0))
+	v.follow(rows)
 	parts := []string{v.totalsPanel(a, w)}
 	if v.detail && len(rows) > 0 {
 		return strings.Join(append(parts, v.detailView(a, rows[v.cursor], w)), "\n")
@@ -769,7 +792,7 @@ func (v *fleetView) detailView(a *App, r *fleet.Relay, w int) string {
 		fp := rep.Relay.Fingerprint
 		if fp == "" {
 			fp = t.Subtle.Render("not generated yet")
-		} else if cw < 64 {
+		} else if cw < 64 && len(fp) > 20 {
 			fp = fp[:8] + "…" + fp[len(fp)-8:]
 		}
 		relayRows = append(relayRows, [2]string{"Fingerprint", fp})
@@ -778,24 +801,10 @@ func (v *fleetView) detailView(a *App, r *fleet.Relay, w int) string {
 		if withDir.Directory == nil {
 			withDir.Directory = v.model.DirectoryOf(r)
 		}
-		reach := t.Subtle.Render("not tested since startup")
-		switch verdict, _ := withDir.ReachabilityVerdict(); {
-		case rep.Reachability.IPv4 && rep.Reachability.IPv6:
-			reach = statusIcon(t, true, false) + " reachable (IPv4 + IPv6)"
-		case rep.Reachability.IPv4:
-			reach = statusIcon(t, true, false) + " reachable"
-		case verdict == status.ReachNo:
-			reach = statusIcon(t, false, false) + " not reachable from outside"
-		case verdict == status.ReachYes:
-			reach = statusIcon(t, true, false) + " reachable (in consensus)"
-		}
-		version := rep.Tor.Version
-		if version == "" {
-			version = "not installed"
-		}
+		reach := reachCell(t, withDir)
 		healthRows = [][2]string{
-			{"Service", statusIcon(t, rep.Service.Active, false) + " " + rep.Service.Unit},
-			{"tor", statusIcon(t, rep.Tor.Supported, rep.Tor.Installed) + " " + version},
+			{"Service", serviceCell(t, rep, rep.Service.Unit)},
+			{"tor", statusIcon(t, rep.Tor.Supported, rep.Tor.Installed || rep.Tor.TimedOut) + " " + torVersion(rep)},
 			{"Listener", statusIcon(t, rep.Listener.IPv4 || rep.Listener.IPv6, false) + " TCP " + itoa(rep.Relay.ORPort)},
 			{"Reachability", reach},
 		}

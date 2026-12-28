@@ -17,7 +17,7 @@ import (
 	"github.com/ljkx/tor-relay-setup/internal/host"
 	"github.com/ljkx/tor-relay-setup/internal/onionoo"
 	"github.com/ljkx/tor-relay-setup/internal/plan"
-	"github.com/ljkx/tor-relay-setup/internal/service"
+	"github.com/ljkx/tor-relay-setup/internal/relay"
 	"github.com/ljkx/tor-relay-setup/internal/status"
 	"github.com/ljkx/tor-relay-setup/internal/system"
 )
@@ -182,7 +182,7 @@ func TestReviewRender(t *testing.T) {
 			width: 140,
 			want: []string{
 				"Exit relay · reduced policy · local Unbound DNS", "Nickname     TestRelay", "tor-ops@example.org",
-				"9001 (IPv4) · IPv6 [2001:db8::1]:9001", "≈ 13.4 Mbit/s steady", "Monthly cap  8381 GBytes/month (safety cap)",
+				"9001 (IPv4) · IPv6 [2001:db8::1]:9001", "≈ 13.4 Mbit/s steady", "Traffic cap  8381 GBytes/month (safety cap)",
 				"127.0.0.1:9035 (local only)", "Hostname     unchanged", "/etc/tor/torrc", "Nickname TestRelay",
 				"ExitRelay 1", "IPv6Exit 1", "Enable Unbound",
 			},
@@ -213,7 +213,7 @@ func TestReviewRender(t *testing.T) {
 				s.Family.Mode, s.Family.ImportKey, s.Family.FamilyID = "import", "/root/f.secret_family_key", famID("Q")
 			},
 			width: 140,
-			want:  []string{"Bandwidth    full speed", "Monthly cap  4190 GBytes/month", "import /root/f.secret_family_key", "FamilyId " + famID("Q")},
+			want:  []string{"Bandwidth    full speed", "Traffic cap  4190 GBytes/month", "import /root/f.secret_family_key", "FamilyId " + famID("Q")},
 		},
 		{
 			name:   "no limit",
@@ -481,7 +481,7 @@ func TestApplyView(t *testing.T) {
 				ap.env = plan.NewEnv(a.opt.Host, a.checks.Facts, ap.setup, "p")
 				ap.env.FamilyID = famID("F")
 				ap.finger = strings.Repeat("AB", 20)
-				ap.reaching, ap.reachDone, ap.reach = true, true, service.SelfTest{IPv4: true, IPv6: true}
+				ap.reaching, ap.reachDone, ap.reach = true, true, relay.SelfTest{IPv4: true, IPv6: true}
 				finish(ap, nil)
 			},
 			want: []string{"Relay configured", "Your relay", "Nickname      TestRelay", "Fingerprint   " + strings.Repeat("AB", 20),
@@ -491,7 +491,7 @@ func TestApplyView(t *testing.T) {
 			name: "configured but not confirmed",
 			prepare: func(a *App, ap *apply) {
 				ap.env = plan.NewEnv(a.opt.Host, a.checks.Facts, ap.setup, "p")
-				ap.reachDone, ap.reach = true, service.SelfTest{Failed: true}
+				ap.reachDone, ap.reach = true, relay.SelfTest{Failed: true}
 				finish(ap, nil)
 			},
 			want:    []string{"! not confirmed — check the provider firewall for TCP 9001"},
@@ -729,13 +729,6 @@ func TestConsoleCardsShortFingerprint(t *testing.T) {
 	c := newConsole()
 	c.report, c.loaded = consoleReport(), true
 	c.report.Relay.Fingerprint = "BROKEN" // e.g. a truncated /var/lib/tor/fingerprint file
-	defer func() {
-		if r := recover(); r != nil {
-			t.Skipf("BUG: console.cards (internal/tui/console.go, `fp[:8] + \"…\" + fp[len(fp)-8:]`) panics "+
-				"when the fingerprint read from /var/lib/tor/fingerprint is shorter than 16 characters and the card "+
-				"is narrower than 60 columns (status.Collect does not validate it): %v", r)
-		}
-	}()
 	got := strip(c.cards(a, 50))
 	if !strings.Contains(got, "BROKEN") {
 		t.Errorf("short fingerprint not shown:\n%s", got)
@@ -756,7 +749,7 @@ func TestConsoleViewAndKeys(t *testing.T) {
 		t.Errorf("up from the top: cursor = %d", c.cursor)
 	}
 	c.update(a, tea.KeyPressMsg{Code: tea.KeyDown})
-	c.update(a, tea.KeyPressMsg{Code: 'j', Text: "j"})
+	c.update(a, tea.KeyPressMsg{Code: tea.KeyDown})
 	if c.cursor != 1 {
 		t.Errorf("cursor = %d, want 1", c.cursor)
 	}

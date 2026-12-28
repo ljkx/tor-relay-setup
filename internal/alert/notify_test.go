@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ljkx/tor-relay-setup/internal/host"
 )
@@ -300,5 +301,51 @@ argv = ["/bin/true"]
 	want := "ntfy[0] (ntfy.example.org); webhook[0] (hooks.example.org); email[0] (ops@example.org); command[0] (/bin/true)"
 	if strings.Join(names, "; ") != want {
 		t.Errorf("names %q", names)
+	}
+}
+
+// A 302 turns the POST into a GET of a web page, which answers 200 although
+// nothing was published. A 307 or 308 keeps the POST.
+func TestHTTPRedirects(t *testing.T) {
+	for _, code := range []int{http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		published := ""
+		mux := http.NewServeMux()
+		mux.Handle("/topic", http.RedirectHandler("/new/topic", code))
+		mux.HandleFunc("/new/topic", func(_ http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost {
+				body, _ := io.ReadAll(r.Body)
+				published = string(body)
+			}
+		})
+		srv := httptest.NewServer(mux)
+		err := Ntfy{Config: NtfyConfig{URL: srv.URL + "/topic"}, HTTP: srv.Client()}.Send(context.Background(), testMessage())
+		srv.Close()
+		if delivered := published == testMessage().Text(); delivered != (err == nil) || delivered != (code >= 307) {
+			t.Errorf("%d: published %v, err %v", code, delivered, err)
+		}
+	}
+}
+
+// Discord refuses texts over 2000 characters, ntfy servers without
+// attachments texts over 4096 bytes.
+func TestLongMessagesAreShortened(t *testing.T) {
+	m := testMessage()
+	m.Alerts[1].Body = strings.Repeat("ä", 4000)
+	srv := newRecorder(t, http.StatusOK)
+	if err := (Webhook{Config: WebhookConfig{URL: srv.URL, Format: "slack"}, HTTP: srv.Client()}).Send(context.Background(), m); err != nil {
+		t.Fatal(err)
+	}
+	if err := (Ntfy{Config: NtfyConfig{URL: srv.URL + "/t"}, HTTP: srv.Client()}).Send(context.Background(), m); err != nil {
+		t.Fatal(err)
+	}
+	var slack map[string]string
+	if err := json.Unmarshal([]byte(srv.body(0)), &slack); err != nil {
+		t.Fatal(err)
+	}
+	for limit, text := range map[int]string{2000: slack["text"], 4096: srv.body(1)} {
+		if len(text) > limit || len(text) < limit-1 || !utf8.ValidString(text) || strings.ContainsRune(text, utf8.RuneError) ||
+			!strings.Contains(text, "[CRITICAL] tor@default is not running") || !strings.HasSuffix(text, "ä\n… (shortened)") {
+			t.Errorf("limit %d: %d bytes, ends in %q", limit, len(text), text[len(text)-40:])
+		}
 	}
 }

@@ -161,6 +161,29 @@ func bridgeStep(s config.Setup) Step {
 	}
 }
 
+// undoBridgeStep takes back what an earlier bridgeStep loosened when the
+// setup no longer needs it, such as obfs4 moving from port 443 to a high
+// port, or a bridge becoming a relay.
+func undoBridgeStep(ctx context.Context, h host.Host, r Reporter, s config.Setup) error {
+	if bridgeStepNeeded(s) {
+		return nil
+	}
+	_, dropInDir := noFileUnit(s.Instance())
+	if _, err := h.Stat(dropInDir + "/" + bridgeDropIn); err == nil {
+		if err := removeDropIn(ctx, h, dropInDir, bridgeDropIn); err != nil {
+			return err
+		}
+		r.Note(Info, "Removed "+dropInDir+"/"+bridgeDropIn+": no transport needs a port below 1024 any more")
+	}
+	if !s.Instance().IsDefault() {
+		return nil // named instances have no AppArmor profile
+	}
+	if old, err := h.ReadFile(AppArmorLocal); err == nil && strings.Contains(string(old), appArmorBegin) {
+		return applyAppArmor(ctx, h, r, nil)
+	}
+	return nil
+}
+
 const noNewPrivilegesDropIn = `# Managed by tor-relay-setup: the obfs4 transport binds a port below 1024 with
 # a file capability (setcap), which NoNewPrivileges=yes would make the kernel
 # ignore. See https://community.torproject.org/relay/setup/bridge/debian-ubuntu/

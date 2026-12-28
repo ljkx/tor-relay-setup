@@ -16,9 +16,11 @@ var purgeable = []string{"grafana", "prometheus", "caddy"}
 
 // UninstallSteps stops the stack. Without purge the packages, data and
 // configuration stay, so `monitor install` brings it back as it was; with
-// purge everything this tool created goes, including Prometheus's history
-// and Grafana's database. Firewall rules are left alone either way. In
-// local mode Caddy is not part of the stack and is left alone too.
+// purge everything this tool created goes. Prometheus's history, Grafana's
+// database and the apt sources go only when the state file says that this
+// tool added the package or the source: a server may have had its own
+// Prometheus or Grafana before. Firewall rules are left alone either way.
+// In local mode Caddy is not part of the stack and is left alone too.
 func UninstallSteps(st State, purge bool) []plan.Step {
 	units := UnitsFor(st)
 	steps := []plan.Step{{
@@ -52,15 +54,31 @@ func UninstallSteps(st State, purge bool) []plan.Step {
 		}
 	}
 	files := []string{
-		ServeConfigPath, AdminPasswordPath, PrometheusToken, PrometheusRules,
-		GrafanaDatasource, GrafanaProvider, GrafanaDashboards,
-		"/var/lib/grafana", "/var/lib/prometheus/metrics2", "/var/cache/tor-relay-setup-fleet", MonitorHome,
-		GrafanaRepo.SourcesPath, GrafanaRepo.KeyringPath, CaddyRepo.SourcesPath, CaddyRepo.KeyringPath,
-		StatePath,
+		ServeConfigPath, PrometheusToken, PrometheusRules, GrafanaDatasource, GrafanaProvider, GrafanaDashboards,
+		"/var/cache/tor-relay-setup-fleet", MonitorHome,
 	}
-	purgeChanges := []string{"Delete Grafana's database and Prometheus's metrics history, the monitor SSH key, serve.toml, the admin password file and the apt sources this tool added"}
+	purgeChanges := []string{"Delete the monitor SSH key and serve.toml"}
 	if len(pkgs) > 0 {
 		purgeChanges = append([]string{"Purge the packages monitor install added: " + strings.Join(pkgs, ", ")}, purgeChanges...)
+	}
+	const notOurs = ": there is no record that monitor install installed it"
+	if slices.Contains(pkgs, "grafana") {
+		files = append(files, "/var/lib/grafana", AdminPasswordPath)
+		purgeChanges = append(purgeChanges, "Delete Grafana's database and "+AdminPasswordPath)
+	} else {
+		purgeChanges = append(purgeChanges, "Keep Grafana, its database and "+AdminPasswordPath+notOurs)
+	}
+	if slices.Contains(pkgs, "prometheus") {
+		files = append(files, "/var/lib/prometheus/metrics2")
+		purgeChanges = append(purgeChanges, "Delete Prometheus's metrics history")
+	} else {
+		purgeChanges = append(purgeChanges, "Keep Prometheus and its metrics history"+notOurs)
+	}
+	for _, repo := range []Repo{GrafanaRepo, CaddyRepo} {
+		if slices.Contains(st.Repos, repo.SourcesPath) {
+			files = append(files, repo.SourcesPath, repo.KeyringPath)
+			purgeChanges = append(purgeChanges, "Delete the "+repo.Name+" apt source and its key")
+		}
 	}
 	purgeChanges = append(purgeChanges, "Remove the "+MonitorUser+" user")
 	return append(steps, plan.Step{
@@ -82,6 +100,10 @@ func UninstallSteps(st State, purge bool) []plan.Step {
 				if _, err := h.Run(ctx, host.Command{Name: "userdel", Args: []string{MonitorUser}, Mutates: true}); err != nil {
 					return err
 				}
+			}
+			// Last, so that a purge that failed can be run again.
+			if err := h.Remove(StatePath); err != nil {
+				return err
 			}
 			r.Note(plan.Info, "Firewall rules were left alone (ufw status numbered; ufw delete N)")
 			return nil

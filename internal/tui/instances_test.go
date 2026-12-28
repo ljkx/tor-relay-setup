@@ -197,6 +197,7 @@ func TestAddRelayOpensNewInstanceWizard(t *testing.T) {
 	a := testApp()
 	a.opt.Host = relayHost(t)
 	c := newConsole()
+	c.loaded = true
 	a.screen = c
 	next, _ := c.update(a, press("n"))
 	w, ok := next.(*wizard)
@@ -246,6 +247,7 @@ func TestAddRelayRefusesBeyondPerIPLimit(t *testing.T) {
 	}
 	a.opt.Host = f
 	c := newConsole()
+	c.loaded = true
 	next, cmd := c.update(a, press("n"))
 	if next != c || cmd == nil {
 		t.Fatalf("n with %d relays opened %T", relay.MaxRelaysPerIPv4, next)
@@ -351,7 +353,8 @@ func TestInstanceTasks(t *testing.T) {
 	}
 	f := host.NewFake()
 	f.Dry = true
-	summary, err := backupTask(inst, "")(context.Background(), f, func(string) {}, func(float64, string) {})
+	f.Files[inst.TorrcPath] = []byte("ORPort 9002\n")
+	summary, err := backupTask(inst)(context.Background(), f, func(string) {}, func(float64, string) {})
 	if err != nil || !strings.Contains(summary, "/var/lib/tor-instances/relay2/keys to /root/tor-relay-keys-relay2-") {
 		t.Errorf("backup summary = %q, %v", summary, err)
 	}

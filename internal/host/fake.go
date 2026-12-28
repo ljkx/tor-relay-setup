@@ -124,6 +124,13 @@ func (f *Fake) WriteFile(p string, data []byte, opt FileOptions) (Change, error)
 	switch {
 	case exists && bytes.Equal(old, data):
 		ch.Unchanged = true
+		// Like Local, fix the mode and owner the caller asks for.
+		if opt.Mode != 0 && !f.Dry {
+			f.Modes[p] = opt.Mode
+		}
+		if opt.Owner != "" && !f.Dry {
+			f.Owners[p] = opt.Owner
+		}
 		return ch, nil
 	case exists && opt.Backup:
 		ch.BackupOf = p + ".bak.test"
@@ -142,7 +149,9 @@ func (f *Fake) WriteFile(p string, data []byte, opt FileOptions) (Change, error)
 		mode = 0o644
 	}
 	f.Modes[p] = mode
-	f.Owners[p] = opt.Owner
+	if !opt.KeepOwner || opt.Owner != "" || !exists {
+		f.Owners[p] = opt.Owner
+	}
 	return ch, nil
 }
 

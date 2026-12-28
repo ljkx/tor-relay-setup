@@ -192,6 +192,32 @@ func LocalMode(prev State, localFlag, domainFlag bool) bool {
 	return localFlag || (!domainFlag && prev.Local())
 }
 
+// KeepRecorded fills the options whose flags the operator did not set from
+// the setup an earlier install recorded, so running it again (to rotate the
+// token, say) does not reset the inventory or publish a fleet UI that was
+// off. set holds the names of the flags that were given.
+func (o *Options) KeepRecorded(prev State, set map[string]bool) {
+	if !set["inventory"] {
+		o.Inventory = prev.Inventory
+	}
+	if !set["admin-user"] {
+		o.AdminUser = prev.AdminUser
+	}
+	// Local mode uses none of the rest, and its record does not have them.
+	if o.Local || prev.Local() || !prev.Installed() {
+		return
+	}
+	if !set["domain"] {
+		o.Domain = prev.Domain
+	}
+	if !set["email"] {
+		o.Email = prev.Email
+	}
+	if !set["fleet-path"] {
+		o.FleetPath = prev.FleetPath
+	}
+}
+
 // localConflicts lists the public-mode options set together with Local.
 func (o Options) localConflicts() []error {
 	const switchHint = " (to publish Grafana over HTTPS instead, run monitor install --domain NAME without --local)"

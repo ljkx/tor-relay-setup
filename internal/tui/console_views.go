@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"charm.land/bubbles/v2/key"
@@ -33,6 +34,7 @@ type logView struct {
 	follow bool
 	events chan tea.Msg
 	cancel context.CancelFunc
+	closed <-chan struct{} // the view was left
 }
 
 func newLogView(back *console) *logView {
@@ -42,7 +44,7 @@ func newLogView(back *console) *logView {
 func (l *logView) start(a *App) tea.Cmd {
 	l.resize(a)
 	ctx, cancel := context.WithCancel(context.Background())
-	l.cancel = cancel
+	l.cancel, l.closed = cancel, ctx.Done()
 	events := l.events
 	tor := service.Tor{Host: a.opt.Host, Unit: l.back.selected().Unit}
 	go func() {
@@ -57,9 +59,18 @@ func (l *logView) start(a *App) tea.Cmd {
 }
 
 func (l *logView) listen() tea.Cmd {
-	ch := l.events
-	return func() tea.Msg { return <-ch }
+	ch, closed := l.events, l.closed
+	return func() tea.Msg {
+		select {
+		case m := <-ch:
+			return m
+		case <-closed:
+			return nil
+		}
+	}
 }
+
+func (l *logView) scrolls() {}
 
 func (l *logView) resize(a *App) {
 	l.vp.SetWidth(a.contentWidth())
@@ -213,7 +224,7 @@ func (f *familyView) start(a *App, key string) (screen, tea.Cmd) {
 				}
 				return nil
 			}),
-			huh.NewInput().Title("FamilyId (empty when NAME.public_family_id is next to the key)").Value(&f.id),
+			huh.NewInput().Title("FamilyId (optional: checked against the key)").Value(&f.id),
 		)).WithTheme(a.theme.Form()).WithShowHelp(false).WithKeyMap(escKeyMap())
 	case "x":
 		if len(r.Family.IDs) == 0 {
@@ -241,13 +252,7 @@ func (f *familyView) start(a *App, key string) (screen, tea.Cmd) {
 		}
 		return newConfirmView(f, question, func() (screen, tea.Cmd) {
 			return newTask(a, back, "Remove legacy MyFamily", func(ctx context.Context, h host.Host, out func(string), progress func(float64, string)) (string, error) {
-				data, err := h.ReadFile(inst.TorrcPath)
-				if err != nil {
-					return "", err
-				}
-				doc := relay.ParseDocument(data)
-				doc.SetMyFamily(nil)
-				if err := writeTorrc(ctx, h, inst, doc.Bytes(), false, out); err != nil {
+				if err := editTorrc(ctx, h, inst, false, out, func(d *relay.Document) { d.SetMyFamily(nil) }); err != nil {
 					return "", err
 				}
 				return "MyFamily removed; FamilyId keeps the family together.", nil
@@ -263,8 +268,6 @@ func (f *familyView) start(a *App, key string) (screen, tea.Cmd) {
 func (f *familyView) run(a *App) (screen, tea.Cmd) {
 	back := f.back
 	inst := back.selected()
-	keyDir := back.report.Family.KeyDirectory
-	current := append([]string(nil), back.report.Family.IDs...)
 	// Every relay on a server belongs in the same family; the key is
 	// installed per instance, so say what is left to do on the others.
 	others := ""
@@ -275,6 +278,10 @@ func (f *familyView) run(a *App) (screen, tea.Cmd) {
 	case "create":
 		name := f.name
 		return newTask(a, back, "Create family key "+name, func(ctx context.Context, h host.Host, out func(string), progress func(float64, string)) (string, error) {
+			keyDir, err := familyKeyDir(h, inst)
+			if err != nil {
+				return "", err
+			}
 			work, err := os.MkdirTemp("", "tor-family-")
 			if err != nil {
 				return "", err
@@ -292,7 +299,7 @@ func (f *familyView) run(a *App) (screen, tea.Cmd) {
 				return "Dry run: a key would be generated and added as a FamilyId.", nil
 			}
 			progress(60, "updating torrc")
-			if err := updateFamilyIDs(ctx, h, inst, append(current, id), out); err != nil {
+			if err := updateFamilyIDs(ctx, h, inst, out, func(ids []string) []string { return append(ids, id) }); err != nil {
 				return "", err
 			}
 			return "FamilyId " + id + "\nCopy the key to your other relays: Relay family → Share." + others, nil
@@ -300,35 +307,29 @@ func (f *familyView) run(a *App) (screen, tea.Cmd) {
 	case "import":
 		path, id := strings.TrimSpace(f.path), strings.TrimSpace(f.id)
 		return newTask(a, back, "Import family key", func(ctx context.Context, h host.Host, out func(string), progress func(float64, string)) (string, error) {
-			data, err := os.ReadFile(path)
+			keyDir, err := familyKeyDir(h, inst)
 			if err != nil {
 				return "", err
 			}
-			if pub, err := os.ReadFile(strings.TrimSuffix(path, ".secret_family_key") + ".public_family_id"); err == nil {
-				id = strings.TrimSpace(string(pub))
+			name, data, id, err := family.Load(path, id)
+			if err != nil {
+				return "", err
 			}
-			if !relay.ValidFamilyID(id) {
-				return "", errors.New("no valid FamilyId: put NAME.public_family_id next to the key or enter the ID")
-			}
-			name := strings.TrimSuffix(filepath.Base(path), ".secret_family_key")
 			if err := family.Install(h, keyDir, name, data, id, inst.User); err != nil {
 				return "", err
 			}
-			if err := updateFamilyIDs(ctx, h, inst, append(current, id), out); err != nil {
+			if err := updateFamilyIDs(ctx, h, inst, out, func(ids []string) []string { return append(ids, id) }); err != nil {
 				return "", err
 			}
 			return "Joined family " + id + ". Delete the copied key files from where you uploaded them." + others, nil
 		})
 	case "remove":
 		drop := f.remove
-		var keep []string
-		for _, id := range current {
-			if id != drop {
-				keep = append(keep, id)
-			}
-		}
 		return newTask(a, back, "Remove FamilyId", func(ctx context.Context, h host.Host, out func(string), progress func(float64, string)) (string, error) {
-			if err := updateFamilyIDs(ctx, h, inst, keep, out); err != nil {
+			without := func(ids []string) []string {
+				return slices.DeleteFunc(ids, func(id string) bool { return id == drop })
+			}
+			if err := updateFamilyIDs(ctx, h, inst, out, without); err != nil {
 				return "", err
 			}
 			return "Removed " + drop + ". Key files were left in place.", nil
@@ -337,15 +338,24 @@ func (f *familyView) run(a *App) (screen, tea.Cmd) {
 	return f, nil
 }
 
-func updateFamilyIDs(ctx context.Context, h host.Host, inst relay.Instance, ids []string, out func(string)) error {
+// updateFamilyIDs changes the FamilyIds in inst's torrc as it is now, which
+// may be newer than the report on screen.
+func updateFamilyIDs(ctx context.Context, h host.Host, inst relay.Instance, out func(string), change func(ids []string) []string) error {
+	// Sandbox 1 cannot open new key files after start-up: restart, not reload.
+	return editTorrc(ctx, h, inst, true, out, func(d *relay.Document) { d.SetFamilyIDs(change(d.FamilyIDs())) })
+}
+
+// familyKeyDir is where inst's tor looks for family keys.
+func familyKeyDir(h host.Host, inst relay.Instance) (string, error) {
+	inst = inst.OrDefault()
 	data, err := h.ReadFile(inst.TorrcPath)
 	if err != nil {
-		return err
+		return "", err
 	}
 	doc := relay.ParseDocument(data)
-	doc.SetFamilyIDs(ids)
-	// Sandbox 1 cannot open new key files after start-up: restart, not reload.
-	return writeTorrc(ctx, h, inst, doc.Bytes(), true, out)
+	fkd, _ := doc.Get("FamilyKeyDirectory")
+	kd, _ := doc.Get("KeyDirectory")
+	return family.KeyDirectory(fkd, kd, doc.DataDirectoryOr(inst.DataDir)), nil
 }
 
 func (f *familyView) view(a *App) string {
@@ -407,10 +417,10 @@ func (f *familyView) keys(a *App) []string {
 // editView changes common settings in the live torrc.
 type editView struct {
 	back *console
+	inst relay.Instance // the relay the form was opened for
 	form *huh.Form
 	ans  *answers
-	doc  *relay.Document
-	was  config.Setup
+	was  config.Setup // the answers before any change
 	// metrics is the MetricsPort address used when it is switched on.
 	metrics string
 }
@@ -421,8 +431,7 @@ func newEditView(a *App, back *console) (screen, tea.Cmd) {
 	if err != nil {
 		return back, toast("Cannot read " + inst.TorrcPath + ": " + err.Error())
 	}
-	doc := relay.ParseDocument(data)
-	s := config.FromDocument(doc)
+	s := config.FromDocument(relay.ParseDocument(data))
 	if !inst.IsDefault() {
 		s.Relay.Instance = inst.Name
 	}
@@ -430,18 +439,19 @@ func newEditView(a *App, back *console) (screen, tea.Cmd) {
 	// port no other relay instance on this server uses.
 	withMetrics := s
 	withMetrics.Relay.MetricsPort = true
-	e := &editView{back: back, ans: answersFrom(s), doc: doc, was: s, metrics: plan.ResolveMetricsAddress(a.opt.Host, withMetrics)}
+	e := &editView{back: back, inst: inst, ans: answersFrom(s), metrics: plan.ResolveMetricsAddress(a.opt.Host, withMetrics)}
 	e.ans.ContactFormat = "free"
+	e.was = e.ans.setup()
 	ans := e.ans
 	relayFields := []huh.Field{
 		huh.NewInput().Title("Nickname").Value(&ans.Nickname).Validate(func(s string) error {
-			if !relay.ValidNickname(strings.TrimSpace(s)) {
+			if s = strings.TrimSpace(s); s != e.was.Relay.Nickname && !relay.ValidNickname(s) {
 				return errors.New("1–19 letters or digits")
 			}
 			return nil
 		}),
 		huh.NewInput().Title("ContactInfo").Value(&ans.ContactFree).Validate(func(s string) error {
-			if !relay.ValidContactInfo(strings.TrimSpace(s)) {
+			if s = strings.TrimSpace(s); s != e.was.Relay.Contact && !relay.ValidContactInfo(s) {
 				return errors.New("required, max 250 characters, no '#'")
 			}
 			return nil
@@ -454,17 +464,12 @@ func newEditView(a *App, back *console) (screen, tea.Cmd) {
 	e.form = huh.NewForm(
 		huh.NewGroup(relayFields...).Title("Relay"),
 		huh.NewGroup(
-			huh.NewSelect[string]().Title("Bandwidth").Options(bandwidthOptions(ans.BandwidthMode)...).Value(&ans.BandwidthMode),
+			huh.NewSelect[string]().Title("Bandwidth").Options(bandwidthOptions(ans.KeepLimits)...).Value(&ans.BandwidthMode),
 		).Title("Bandwidth"),
 		huh.NewGroup(
 			huh.NewInput().Title("Monthly quota").Description("e.g. 10TB (decimal) or 9313GiB").Value(&ans.Quota).
-				Validate(func(s string) error {
-					if _, err := relay.ParseQuota(s); err != nil {
-						return errors.New("a quota such as 10TB")
-					}
-					return nil
-				}),
-			huh.NewInput().Title("Headroom (%)").Value(&ans.Headroom),
+				Validate(ans.validQuota),
+			huh.NewInput().Title("Headroom (%)").Value(&ans.Headroom).Validate(validHeadroom),
 			huh.NewSelect[string]().Title("Traffic counted as").Options(
 				huh.NewOption("in + out combined", string(relay.RuleSum)),
 				huh.NewOption("outbound only", string(relay.RuleOut)),
@@ -475,8 +480,8 @@ func newEditView(a *App, back *console) (screen, tea.Cmd) {
 			return ans.BandwidthMode != string(relay.BandwidthSteady) && ans.BandwidthMode != string(relay.BandwidthAccounting)
 		}),
 		huh.NewGroup(
-			huh.NewInput().Title("Rate (Mbit/s)").Value(&ans.RateMbit),
-			huh.NewInput().Title("Burst (Mbit/s)").Value(&ans.BurstMbit),
+			huh.NewInput().Title("Rate (Mbit/s)").Value(&ans.RateMbit).Validate(validRate),
+			huh.NewInput().Title("Burst (Mbit/s, empty = 2× rate)").Value(&ans.BurstMbit).Validate(ans.validBurst),
 		).WithHideFunc(func() bool { return ans.BandwidthMode != string(relay.BandwidthManual) }),
 	).WithTheme(a.theme.Form()).WithShowHelp(false).WithKeyMap(escKeyMap())
 	return e, e.form.Init()
@@ -491,42 +496,55 @@ func (e *editView) update(a *App, msg tea.Msg) (screen, tea.Cmd) {
 	case huh.StateAborted:
 		return e.back, nil
 	case huh.StateCompleted:
-		s := e.ans.setup()
-		bw, err := s.Bandwidth.Resolve()
-		if err != nil {
-			return e.back, toast("Bandwidth: " + err.Error())
-		}
-		doc := e.doc
-		doc.Set("Nickname", s.Relay.Nickname)
-		doc.Set("ContactInfo", relay.Quote(s.Relay.Contact))
-		doc.SetBandwidth(bw)
-		if s.Relay.MetricsPort {
-			doc.SetMetricsPort(e.metrics)
-		} else {
-			doc.SetMetricsPort("")
-		}
-		restart := s.Relay.Sandbox != e.was.Relay.Sandbox
-		switch {
-		case e.was.IsBridge(): // a bridge never sandboxes; leave torrc alone
-		case s.Relay.Sandbox:
-			doc.Set("Sandbox", "1")
-		default:
-			doc.Set("Sandbox", "0")
-		}
-		data := doc.Bytes()
-		inst := e.back.selected()
-		return newTask(a, e.back, "Apply settings", func(ctx context.Context, h host.Host, out func(string), progress func(float64, string)) (string, error) {
-			if err := writeTorrc(ctx, h, inst, data, restart, out); err != nil {
-				return "", err
-			}
-			return "Settings applied.", nil
-		})
+		return e.apply(a)
 	}
 	return e, cmd
 }
 
+// apply writes the answers that changed; the other lines of the torrc,
+// including limits this form shows rounded, stay as they are.
+func (e *editView) apply(a *App) (screen, tea.Cmd) {
+	was, now := e.was, e.ans.setup()
+	var edits []func(*relay.Document)
+	if now.Relay.Nickname != was.Relay.Nickname {
+		edits = append(edits, func(d *relay.Document) { d.Set("Nickname", now.Relay.Nickname) })
+	}
+	if now.Relay.Contact != was.Relay.Contact {
+		edits = append(edits, func(d *relay.Document) { d.Set("ContactInfo", relay.Quote(now.Relay.Contact)) })
+	}
+	if now.Bandwidth != was.Bandwidth {
+		bw, err := now.Bandwidth.Resolve()
+		if err != nil {
+			return e.back, toast("Bandwidth: " + err.Error())
+		}
+		edits = append(edits, func(d *relay.Document) { d.SetBandwidth(bw) })
+	}
+	if now.Relay.MetricsPort != was.Relay.MetricsPort {
+		addr := ""
+		if now.Relay.MetricsPort {
+			addr = e.metrics
+		}
+		edits = append(edits, func(d *relay.Document) { d.SetMetricsPort(addr) })
+	}
+	restart := now.Relay.Sandbox != was.Relay.Sandbox
+	if restart {
+		sandbox := map[bool]string{true: "1", false: "0"}[now.Relay.Sandbox]
+		edits = append(edits, func(d *relay.Document) { d.Set("Sandbox", sandbox) })
+	}
+	if len(edits) == 0 {
+		return e.back, toast("Nothing changed.")
+	}
+	inst := e.inst
+	return newTask(a, e.back, "Apply settings"+instanceTitle(inst), func(ctx context.Context, h host.Host, out func(string), progress func(float64, string)) (string, error) {
+		if err := editTorrc(ctx, h, inst, restart, out, edits...); err != nil {
+			return "", err
+		}
+		return "Settings applied.", nil
+	})
+}
+
 func (e *editView) view(a *App) string {
-	return a.theme.Title.Render(" Edit settings") + a.theme.Subtle.Render(instanceTitle(e.back.selected())+" · verified with tor before anything is written") +
+	return a.theme.Title.Render(" Edit settings") + a.theme.Subtle.Render(instanceTitle(e.inst)+" · verified with tor before anything is written") +
 		"\n\n" + panel(a.theme, "", e.form.View(), clamp(a.contentWidth(), 40, 100), true)
 }
 

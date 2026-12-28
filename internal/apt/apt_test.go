@@ -3,6 +3,8 @@ package apt
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -124,7 +126,7 @@ func TestParseStatusError(t *testing.T) {
 	}
 }
 
-var wantEnv = []string{"DEBIAN_FRONTEND=noninteractive", "NEEDRESTART_MODE=a", "APT_LISTCHANGES_FRONTEND=none"}
+var wantEnv = []string{"LC_ALL=C", "DEBIAN_FRONTEND=noninteractive", "NEEDRESTART_MODE=a", "APT_LISTCHANGES_FRONTEND=none"}
 
 func baseArgs(lock string) []string {
 	return []string{
@@ -489,5 +491,62 @@ func TestNoRecommends(t *testing.T) {
 	}
 	if strings.Contains(lines[1], "--no-install-recommends") {
 		t.Errorf("update = %s", lines[1])
+	}
+}
+
+func TestUpdateWaitsForListsLock(t *testing.T) {
+	old := listsLockPoll
+	listsLockPoll = time.Millisecond
+	t.Cleanup(func() { listsLockPoll = old })
+	locked := func(tries int) *host.Fake {
+		h := host.NewFake()
+		h.Handler = func(host.Command) (host.Result, error) {
+			if tries--; tries < 0 {
+				return host.Result{}, nil
+			}
+			out := "E: Could not get lock /var/lib/apt/lists/lock. It is held by process 812 (apt-get)\n"
+			return host.Result{Output: out, ExitCode: 100}, &host.ExitError{Command: "apt-get", ExitCode: 100, Output: out}
+		}
+		return h
+	}
+	if err := (Client{Host: locked(2)}).Update(t.Context(), nil, nil); err != nil {
+		t.Errorf("update gave up while apt-daily held the lock: %v", err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := (Client{Host: locked(1 << 30)}).Update(ctx, nil, nil); !errors.Is(err, context.Canceled) {
+		t.Errorf("cancelled while waiting: %v", err)
+	}
+}
+
+// Killing apt-get while dpkg configures packages leaves them half installed.
+func TestCancelLetsInstallFinish(t *testing.T) {
+	dir := t.TempDir()
+	mark := filepath.Join(dir, "configured")
+	started := filepath.Join(dir, "started")
+	script := "#!/bin/sh\n: > " + started + "\nsleep 0.3\n: > " + mark + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "apt-get"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() {
+		for ctx.Err() == nil {
+			if _, err := os.Stat(started); err == nil {
+				cancel()
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+	err := Client{Host: host.NewLocal()}.Install(ctx, []string{"tor"}, nil, nil)
+	if _, statErr := os.Stat(mark); statErr != nil {
+		t.Errorf("apt-get was killed before it finished: %v", err)
+	}
+	if ctx.Err() == nil {
+		t.Error("the install ended before it was cancelled; the test proves nothing")
+	}
+	if err := (Client{Host: host.NewLocal()}).Install(ctx, []string{"tor"}, nil, nil); !errors.Is(err, context.Canceled) {
+		t.Errorf("install started after the cancellation: %v", err)
 	}
 }

@@ -8,10 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/BurntSushi/toml"
 
+	"github.com/ljkx/tor-relay-setup/internal/metrics"
 	"github.com/ljkx/tor-relay-setup/internal/relay"
 )
 
@@ -60,7 +62,10 @@ type Exit struct {
 	Policy             string `toml:"policy"` // reduced | default | web | custom
 	// CustomPolicy holds the ExitPolicy entries of policy "custom", first
 	// match wins, ending with "reject *:*" (or "accept *:*").
-	CustomPolicy   []string `toml:"custom_policy,omitempty"`
+	CustomPolicy []string `toml:"custom_policy,omitempty"`
+	// ExtraRules go in front of policy "reduced" or "default", e.g. to
+	// reject the network of a complaining provider.
+	ExtraRules     []string `toml:"extra_rules,omitempty"`
 	IPv6Exit       bool     `toml:"ipv6_exit"`
 	Unbound        bool     `toml:"unbound"`
 	LockResolvConf bool     `toml:"lock_resolv_conf"`
@@ -117,7 +122,7 @@ type Family struct {
 	Mode      string `toml:"mode"` // none | generate | import
 	KeyName   string `toml:"key_name"`
 	ImportKey string `toml:"import_key"` // path to NAME.secret_family_key
-	FamilyID  string `toml:"family_id"`  // required for import when no .public_family_id sits next to the key
+	FamilyID  string `toml:"family_id"`  // optional for import: checked against the key
 	// Keep lists FamilyIds already configured on this relay (reconfiguring
 	// an existing relay keeps them).
 	Keep []string `toml:"keep_ids,omitempty"`
@@ -136,6 +141,9 @@ type BandwidthPlan struct {
 	RateKBytes       int `toml:"rate_kbytes,omitempty"`
 	BurstKBytes      int `toml:"burst_kbytes,omitempty"`
 	AccountingGBytes int `toml:"accounting_gbytes,omitempty"`
+	// AccountingStart is when the traffic period starts, in tor's words
+	// ("month 15 00:00", "day 00:00"); empty is "month 1 00:00".
+	AccountingStart string `toml:"accounting_start,omitempty"`
 }
 
 // System holds host-level choices.
@@ -417,6 +425,13 @@ func (s Setup) Validate() error {
 				add("exit.custom_policy: %v", err)
 			}
 		}
+		if len(s.Exit.ExtraRules) > 0 {
+			if p := relay.ExitPolicy(s.Exit.Policy); p == relay.PolicyWeb || p == relay.PolicyCustom {
+				add("exit.extra_rules: only for policy \"reduced\" or \"default\"; put them in custom_policy")
+			} else if _, err := relay.NormalizeRules(s.Exit.ExtraRules); err != nil {
+				add("exit.extra_rules: %v", err)
+			}
+		}
 		if s.Exit.Notice && r.ORPort == relay.ExitNoticePort {
 			add("exit.notice: the notice is served on port %d, which is the ORPort", relay.ExitNoticePort)
 		}
@@ -441,6 +456,11 @@ func (s Setup) Validate() error {
 	default:
 		add("family.mode: must be \"none\", \"generate\" or \"import\"")
 	}
+	for _, id := range s.Family.Keep {
+		if id != "*" && !relay.ValidFamilyID(id) {
+			add("family.keep_ids: %q is not a FamilyId (43 base64 characters)", id)
+		}
+	}
 
 	if _, err := s.Bandwidth.Resolve(); err != nil {
 		add("bandwidth: %v", err)
@@ -459,6 +479,27 @@ func (s Setup) Validate() error {
 
 // Resolve turns the plan into concrete torrc bandwidth settings.
 func (b BandwidthPlan) Resolve() (relay.Bandwidth, error) {
+	bw, err := b.resolve()
+	if err != nil || bw.AccountingMaxGBytes == 0 || b.AccountingStart == "" {
+		return bw, err
+	}
+	start, err := metrics.ParseAccountingStart(b.AccountingStart)
+	if err != nil {
+		return relay.Bandwidth{}, err
+	}
+	if b.QuotaMode() && start.Unit != "month" {
+		return relay.Bandwidth{}, fmt.Errorf("accounting_start %q: a monthly quota needs a month, such as \"month 15 00:00\"", b.AccountingStart)
+	}
+	bw.AccountingStart = strings.Join(strings.Fields(b.AccountingStart), " ")
+	return bw, nil
+}
+
+// QuotaMode reports whether the limits come from MonthlyQuota.
+func (b BandwidthPlan) QuotaMode() bool {
+	return b.Mode == string(relay.BandwidthSteady) || b.Mode == string(relay.BandwidthAccounting)
+}
+
+func (b BandwidthPlan) resolve() (relay.Bandwidth, error) {
 	switch b.Mode {
 	case "", string(relay.BandwidthNone):
 		return relay.Bandwidth{Mode: relay.BandwidthNone}, nil
@@ -528,7 +569,8 @@ func (b BandwidthPlan) Resolve() (relay.Bandwidth, error) {
 // a family that will be generated during apply renders as a placeholder.
 func (s Setup) RelayConfig(familyIDs []string) relay.Config {
 	bw, _ := s.Bandwidth.Resolve()
-	familyIDs = append(append([]string(nil), s.Family.Keep...), familyIDs...)
+	added := slices.DeleteFunc(slices.Clone(familyIDs), func(id string) bool { return slices.Contains(s.Family.Keep, id) })
+	familyIDs = append(slices.Clone(s.Family.Keep), added...)
 	c := relay.Config{
 		Nickname:    s.Relay.Nickname,
 		ContactInfo: s.Relay.Contact,
@@ -561,6 +603,8 @@ func (s Setup) RelayConfig(familyIDs []string) relay.Config {
 	if s.IsExit() {
 		if c.ExitPolicy == relay.PolicyCustom {
 			c.ExitPolicyLines, _ = relay.NormalizePolicy(s.Exit.CustomPolicy)
+		} else {
+			c.ExitPolicyLines, _ = relay.NormalizeRules(s.Exit.ExtraRules)
 		}
 		if s.Exit.Notice {
 			c.ExitNotice = s.Instance().ExitNoticePath()

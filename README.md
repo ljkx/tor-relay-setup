@@ -36,7 +36,7 @@ Set up and run a public **Tor relay** on Debian or Ubuntu from one small, signed
 
 ## Install
 
-The recommended way is the verified installer. It checks the release against `SHA256SUMS`, and verifies the Sigstore build provenance too if the GitHub CLI is installed:
+The recommended way is the verified installer. It checks the release against `SHA256SUMS`, and verifies the Sigstore build provenance too if the GitHub CLI is installed and logged in:
 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/ljkx/tor-relay-setup/main/install.sh
@@ -140,7 +140,7 @@ tor-relay-setup fleet                                      # the fleet dashboard
 tor-relay-setup fleet restart --yes                        # rolling restart, waiting until each relay is back
 ```
 
-The tool uses your own `ssh`, so `~/.ssh/config`, keys, jump hosts, and `known_hosts` all apply, and connections are shared per host. The remote user must be root or have passwordless sudo. With `family.mode = "generate"`, the first relay creates the family key and every other relay imports it.
+The tool uses your own `ssh`, so `~/.ssh/config`, keys, jump hosts, and `known_hosts` all apply, and connections are shared per host. The remote user must be root or have passwordless sudo. With `family.mode = "generate"`, the first relay creates the family key and every other relay imports it, also when you apply again or only to some relays (`--only`).
 
 The **fleet dashboard** probes every relay over SSH every 10 seconds and asks Tor Metrics about the whole fleet at once:
 - **Totals:** relays running, the fleet's share of the network's consensus weight, combined guard and exit probability, live combined throughput, and a month of combined traffic.
@@ -291,7 +291,7 @@ There is no telemetry. The tool only contacts:
 - apt mirrors and `deb.torproject.org`;
 - `onionoo.torproject.org`, for directory status and traffic history;
 - the IPv6 directory authorities, for the optional IPv6 check;
-- `api.github.com`, at most once a day from the console to see whether a newer release exists (`TOR_RELAY_SETUP_NO_UPDATE_CHECK=1` turns that off), and when you run `self-update`.
+- `api.github.com`, at most once a day from the console to see whether a newer release exists (`TOR_RELAY_SETUP_NO_UPDATE_CHECK=1` turns that off), and when you run `self-update`. If the API does not answer, `github.com` is asked instead.
 
 ## Command reference
 

@@ -2,6 +2,76 @@
 
 All notable changes to this project are documented here.
 
+## Unreleased
+
+A full review of the tool: every package was read against the behaviour of tor, apt, ufw, systemd and Prometheus, and each fix below has a regression test.
+
+**Upgrade:** `sudo tor-relay-setup self-update`, then:
+- if you use alerts, run `sudo tor-relay-setup alert install` once, which replaces the systemd unit;
+- if an earlier `monitor install` was interrupted and run again, Grafana may still have its default password. Delete `/etc/tor-relay-setup/grafana-admin` and run `sudo tor-relay-setup monitor install` again. That first run uses no e-mail address unless you pass `--email`.
+
+### Security and privacy
+
+- **Fingerprints of bridges stay on the server:** alerts, the lookup at Tor Metrics and the `info` metric used a bridge's real fingerprint. They now use only the hashed one, so the `info` label changes for bridges. Directory gauges and alerts now work for bridges too.
+- **Grafana's password after an interrupted install:** the new password was recorded before Grafana had accepted it, so a second run could leave the default one. It is now recorded afterwards, and an unfinished install sets it again.
+- **`/metrics` behind a proxy:** `metrics_auth = false` also opened it to requests a reverse proxy passed on. Those now need the token.
+- **Imported family keys:** the FamilyId is derived from the key itself. A key that does not match the expected FamilyId is refused.
+- **Errors in `alerts.toml`** no longer show parts of a token.
+- Go 1.27.5 and newer `golang.org/x` modules, with fixes for known vulnerabilities.
+
+### Fixed: torrc and settings
+
+- **torrc is read the way tor reads it:** comments after a value, continued lines, units with fractions or bits, `NoAdvertise` ports and `FamilyId *` were misread. Reconfiguring could then change them silently.
+- **Reconfiguring keeps more:** the start of the accounting period, hand-written limits and exit rules in front of tor's own policy are kept. New settings: `bandwidth.accounting_start` and `exit.extra_rules`.
+- **Nothing is dropped silently:** the review names every setting of the current torrc that the new one will not have.
+- **Edit settings** changes only the lines you changed.
+
+### Fixed: installing and system changes
+
+- apt waits for another package manager instead of failing, is not killed halfway by Ctrl+C, and its output is read correctly in every language.
+- A service that keeps running in the background no longer blocks the step that started it.
+- A file with the right content but the wrong mode gets its mode fixed.
+- nftables rules are added once, not on every run, with a note when they would not survive a reboot.
+- SSH ports are also found in `ssh.socket`, `ListenAddress` and the current session, so enabling the firewall cannot lock you out.
+- Applying an exit configuration again works with a locked `resolv.conf`. An obfs4 port that is no longer below 1024 gives up its extra privileges.
+- `keys renew` refuses a signing key and certificate that do not belong together.
+- `self-update` no longer needs a GitHub login for `gh`, and no longer fails with HTTP 403 on shared addresses.
+
+### Fixed: console, wizard and plain mode
+
+- `--plain` asks only the questions that apply, keeps answers with Enter, goes back with `<`, and applies nothing when the input ends.
+- `--instance` is honoured by the console. On a server with relays, an unknown name is an error. Actions wait until the console knows which relay it is on.
+- Ctrl+C stops the running work and quits once it has cleaned up. A second one quits at once.
+- The backup contains the identity keys as well as the family keys.
+- Enter on "Apply?" cancels, as the prompt says. Only `y` applies.
+- At 80x24, the focused question, its error and the reason of a failed apply stay on the screen, and long screens can be paged.
+- `k` opens the identity keys, and going back works from questions that are not answered yet.
+
+### Fixed: status, alerts and metrics
+
+- **Lost e-mails:** the systemd sandbox stopped postfix, exim and dma from delivering.
+- **Alerts that failed to send** are sent again. A redirect counts as an error, and long Discord texts are shortened.
+- **Unreachable over IPv6:** a failed IPv6 self-test was hidden by a working IPv4 one. The console, the alert and the fleet metrics now name the address family, and `TorFleetRelayUnreachable` covers both.
+- **Two rules never fired:** `TorRelayOverloadSignal` and `TorRelayStatusStale` used names that nothing exports. CI now tests these rules with promtool.
+- **Fewer false alarms:** "not running" must last until the next run, accounting alerts wait for enough data, and new identity keys no longer raise alerts about lost flags.
+
+### Fixed: fleets
+
+- **One family for the whole fleet:** `apply --inventory --only` could split it. The key now always comes from the relay that has it, and nothing is applied when that relay cannot be reached. A fleet with a generated key can be applied more than once.
+- An `--only` that matches nothing is an error. It used to select every relay.
+- ssh gives up on a dead connection after about 30 seconds, and timeouts and interruptions are named.
+- `proof --check` fails when it checked nothing.
+- Hosts are no longer "unreachable" when `TMPDIR` is a long path.
+- `uninstall` refuses to break a monitoring server and points to `monitor uninstall`.
+
+### Fixed: monitoring server
+
+- `monitor uninstall --purge` removes only the packages, data and apt sources that `monitor install` added.
+- Running `monitor install` again keeps the options you do not repeat, and starts Caddy again after an uninstall.
+- Changing the password or token keeps the owner of `serve.toml`, so the service can still read it.
+- Logging in over plain HTTP works again. Renewed TLS certificates are used within a minute.
+- `fleet authorize --from` refuses an address with host bits set, and its false `AllowUsers` warnings are gone.
+
 ## v3.3.4 - 2026-10-02
 
 ### Fixed

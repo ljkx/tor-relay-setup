@@ -93,13 +93,13 @@ groups:
           description: "tor runs but has not opened its ORPort."
 
       - alert: TorFleetRelayUnreachable
-        expr: tor_relay_fleet_relay_reachable{family="ipv4"} == 0
+        expr: tor_relay_fleet_relay_reachable == 0
         for: 30m
         labels:
           severity: critical
         annotations:
           summary: "The ORPort of {{ $labels.nickname }} on {{ $labels.host }} is not reachable from outside"
-          description: "tor's self-test failed (the series is absent, not 0, while a long-running relay has no recent self-test); check the host and provider firewalls."
+          description: "tor's self-test over {{ $labels.family }} failed, so tor publishes no descriptor (the series is absent, not 0, while a long-running relay has no recent self-test); check the host and provider firewalls."
 
       - alert: TorFleetRelayNotRunningInConsensus
         expr: tor_relay_fleet_relay_published == 1 and tor_relay_fleet_relay_running == 0
@@ -110,8 +110,13 @@ groups:
           summary: "Tor Metrics does not list {{ $labels.nickname }} ({{ $labels.host }}) as running"
           description: "The directory authorities do not consider the relay reachable. Tor Metrics lags by an hour or two."
 
+      # A relay that drops out or loses Guard also changes its role label, so
+      # the two rules that look back match on the relay's identity only.
       - alert: TorFleetRelayDroppedOut
-        expr: tor_relay_fleet_relay_published == 0 and max_over_time(tor_relay_fleet_relay_published[7d]) == 1
+        expr: |
+          tor_relay_fleet_relay_published == 0
+            and on (host, tor_instance, fingerprint)
+            max by (host, tor_instance, fingerprint) (max_over_time(tor_relay_fleet_relay_published[7d])) == 1
         for: 3h
         labels:
           severity: critical
@@ -132,7 +137,10 @@ groups:
           description: "The relay held {{ $labels.flag }} during the last day. Restarts reset Stable and Guard; lower measured bandwidth costs Fast and Guard."
 
       - alert: TorFleetConsensusWeightDropped
-        expr: tor_relay_fleet_relay_consensus_weight < 0.5 * max_over_time(tor_relay_fleet_relay_consensus_weight[7d])
+        expr: |
+          tor_relay_fleet_relay_consensus_weight
+            < on (host, tor_instance, fingerprint) group_left()
+            (0.5 * max by (host, tor_instance, fingerprint) (max_over_time(tor_relay_fleet_relay_consensus_weight[7d])))
         for: 6h
         labels:
           severity: warning

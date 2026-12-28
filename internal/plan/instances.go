@@ -157,7 +157,7 @@ func sharedFamily(h host.Host, s config.Setup, others []relay.InstanceConfig) (*
 			if k.Name == s.Family.KeyName {
 				return &SharedFamilyKey{Instance: o.Name, Key: k}, nil
 			}
-			if slices.Contains(ids, k.ID) {
+			if slices.Contains(ids, k.ID) || slices.Contains(ids, "*") {
 				inUse = append(inUse, SharedFamilyKey{Instance: o.Name, Key: k})
 			}
 		}

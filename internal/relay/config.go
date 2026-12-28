@@ -8,6 +8,7 @@
 package relay
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -69,6 +70,7 @@ type BillingRule string
 const (
 	RuleSum BillingRule = "sum" // inbound + outbound combined
 	RuleOut BillingRule = "out" // outbound only
+	RuleIn  BillingRule = "in"  // inbound only; read back from torrc, never offered
 	RuleMax BillingRule = "max" // max(in, out); Tor's default AccountingRule
 )
 
@@ -84,6 +86,7 @@ type Bandwidth struct {
 
 	AccountingMaxGBytes int         // 0 = no accounting
 	AccountingRule      BillingRule // written only when set and != RuleMax
+	AccountingStart     string      // "" = "month 1 00:00"
 }
 
 // Validate checks the settings used by the selected Mode.
@@ -115,9 +118,9 @@ func (b Bandwidth) Validate() error {
 		errs = append(errs, fmt.Errorf("invalid bandwidth AccountingMaxGBytes %d: must not be negative", b.AccountingMaxGBytes))
 	}
 	switch b.AccountingRule {
-	case "", RuleSum, RuleOut, RuleMax:
+	case "", RuleSum, RuleOut, RuleIn, RuleMax:
 	default:
-		errs = append(errs, fmt.Errorf("invalid bandwidth AccountingRule %q: want sum, out or max", b.AccountingRule))
+		errs = append(errs, fmt.Errorf("invalid bandwidth AccountingRule %q: want sum, out, in or max", b.AccountingRule))
 	}
 	return errors.Join(errs...)
 }
@@ -153,7 +156,7 @@ func (b Bandwidth) accountingLines() []string {
 	if b.AccountingMaxGBytes <= 0 {
 		return nil
 	}
-	lines := []string{"AccountingStart month 1 00:00"}
+	lines := []string{"AccountingStart " + cmp.Or(b.AccountingStart, "month 1 00:00")}
 	if b.AccountingRule != "" && b.AccountingRule != RuleMax {
 		lines = append(lines, "AccountingRule "+string(b.AccountingRule))
 	}
@@ -178,7 +181,8 @@ type Config struct {
 	Bandwidth     Bandwidth
 
 	// ExitPolicyLines are the ExitPolicy entries of PolicyCustom, in tor's
-	// form ("accept *:443"); PolicyWeb uses WebExitPolicy.
+	// form ("accept *:443"), or extra rules in front of PolicyReduced and
+	// PolicyDefault; PolicyWeb uses WebExitPolicy.
 	ExitPolicyLines []string
 	// ExitNotice is the HTML page tor serves as "/" on DirPort 80
 	// (DirPortFrontPage); "" serves none. Exit mode only.
@@ -198,13 +202,10 @@ const ExitNoticePort = 80
 
 // PolicyEntries returns the ExitPolicy lines c renders, if any.
 func (c Config) PolicyEntries() []string {
-	switch c.ExitPolicy {
-	case PolicyWeb:
+	if c.ExitPolicy == PolicyWeb {
 		return WebExitPolicy
-	case PolicyCustom:
-		return c.ExitPolicyLines
 	}
-	return nil
+	return c.ExitPolicyLines
 }
 
 // Validate checks every field and reports all problems at once, each
@@ -231,10 +232,12 @@ func (c Config) Validate() error {
 		if !ValidExitPolicy(c.ExitPolicy) {
 			add("invalid ExitPolicy %q: want reduced, default, web or custom", c.ExitPolicy)
 		}
+		check := NormalizeRules
 		if c.ExitPolicy == PolicyCustom {
-			if _, err := NormalizePolicy(c.ExitPolicyLines); err != nil {
-				add("invalid ExitPolicyLines: %v", err)
-			}
+			check = NormalizePolicy
+		}
+		if _, err := check(c.ExitPolicyLines); err != nil {
+			add("invalid ExitPolicyLines: %v", err)
 		}
 		if c.ExitNotice != "" && (!strings.HasPrefix(c.ExitNotice, "/") || strings.ContainsAny(c.ExitNotice, " \t\"")) {
 			add("invalid ExitNotice %q: need an absolute path without spaces", c.ExitNotice)
@@ -254,7 +257,7 @@ func (c Config) Validate() error {
 		add("invalid Mode %q: want guard, exit or bridge", c.Mode)
 	}
 	for _, id := range c.FamilyIDs {
-		if !ValidFamilyID(id) {
+		if id != "*" && !ValidFamilyID(id) { // "*" declares every installed family key
 			add("invalid FamilyIDs entry %q: need 43 base64 characters", id)
 		}
 	}

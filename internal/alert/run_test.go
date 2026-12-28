@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -297,5 +299,192 @@ func TestRunnerTest(t *testing.T) {
 	r.DryRun = true
 	if err := r.Test(context.Background(), Identify(f.fake, "")); err != nil || ok.count() != 1 || !strings.Contains(out.String(), "would send a test notification to 2 notifier(s)") {
 		t.Errorf("dry test: %v %q", err, out.String())
+	}
+}
+
+// session runs a Runner every five minutes against a fixture and a webhook.
+type session struct {
+	*relayFixture
+	hook   *recorder
+	runner Runner
+	at     time.Time
+}
+
+func newSession(t *testing.T) *session {
+	t.Helper()
+	f, hook := newRelayFixture(t), newRecorder(t, http.StatusOK)
+	cfg := DefaultConfig()
+	cfg.Webhook = []WebhookConfig{{URL: hook.URL}}
+	return &session{relayFixture: f, hook: hook, at: testNow,
+		runner: Runner{Host: f.fake, Config: cfg, Notifiers: cfg.Notifiers(f.fake, hook.Client()), Out: &bytes.Buffer{}}}
+}
+
+// run returns what the webhook was sent, as "status id", and Run's error.
+func (s *session) run(t *testing.T) (string, error) {
+	t.Helper()
+	before := s.hook.count()
+	err := s.runner.Run(context.Background(), s.gather(t, s.at, false))
+	s.at = s.at.Add(5 * time.Minute)
+	if s.hook.count() == before {
+		return "", err
+	}
+	var m Message
+	if jerr := json.Unmarshal([]byte(s.hook.body(before)), &m); jerr != nil {
+		t.Fatal(jerr)
+	}
+	sent := make([]string, len(m.Alerts))
+	for i, n := range m.Alerts {
+		sent[i] = string(n.Status) + " " + n.ID
+	}
+	return strings.Join(sent, "; "), err
+}
+
+// want runs once and compares.
+func (s *session) want(t *testing.T, step, want string) {
+	t.Helper()
+	if got, err := s.run(t); got != want || err != nil {
+		t.Errorf("%s: sent %q (err %v), want %q", step, got, err, want)
+	}
+}
+
+func (s *session) setHookStatus(code int) {
+	s.hook.mu.Lock()
+	defer s.hook.mu.Unlock()
+	s.hook.status = code
+}
+
+// The state file of the release before this format change: an open
+// service-inactive, flags and a sample, no fingerprint.
+func TestRunnerReadsV334State(t *testing.T) {
+	old, err := os.ReadFile("testdata/state-v3.3.4.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := newSession(t)
+	s.fake.Files[DefaultStatePath] = old
+	s.want(t, "first run after the update", "resolved service-inactive")
+	s.want(t, "second run", "")
+	st, err := LoadState(s.fake, DefaultStatePath)
+	if err != nil || st.Fingerprint != testFP || strings.Join(st.Flags, ",") != "Guard,Stable,Fast" {
+		t.Errorf("state %+v (%v)", st, err)
+	}
+	s.set(func(f *relayFixture) { f.flags = []string{"Fast", "Running", "Stable", "Valid"} })
+	s.want(t, "the flags carried over", "firing flag-lost-Guard")
+}
+
+// A lost flag is an event: seen once, and not in the open problems.
+func TestRunnerRepeatsEventsNobodyReceived(t *testing.T) {
+	s := newSession(t)
+	s.want(t, "healthy", "")
+	s.set(func(f *relayFixture) { f.flags = []string{"Fast", "Running", "Stable", "Valid"} })
+	s.setHookStatus(http.StatusBadGateway)
+	if _, err := s.run(t); err == nil {
+		t.Fatal("a failed delivery is an error")
+	}
+	s.setHookStatus(http.StatusOK)
+	s.want(t, "delivery works again", "firing flag-lost-Guard")
+	s.want(t, "once", "")
+}
+
+func TestRunnerRestartIsNoOutage(t *testing.T) {
+	s := newSession(t)
+	unit := "" // what systemctl show prints; empty: the unit is active
+	base := s.fake.Handler
+	s.fake.Handler = func(c host.Command) (host.Result, error) {
+		if c.Name == "systemctl" && unit != "" {
+			if c.Args[0] == "show" {
+				return host.Result{Output: unit}, nil
+			}
+			return host.Result{ExitCode: 3}, &host.ExitError{Command: c.String(), ExitCode: 3}
+		}
+		return base(c)
+	}
+	const (
+		stopping = "ActiveState=deactivating\nSubState=stop-sigterm\n"
+		starting = "ActiveState=activating\nSubState=start\n"
+		crashed  = "ActiveState=activating\nSubState=auto-restart\n"
+	)
+	s.want(t, "healthy", "")
+	unit = stopping
+	s.want(t, "restart under way", "")
+	unit = ""
+	s.want(t, "restarted", "")
+
+	unit = crashed
+	s.want(t, "crash loop, waiting for the next start", "firing service-inactive")
+	unit = starting
+	s.want(t, "crash loop, starting again", "")
+	unit = ""
+	s.want(t, "fixed", "resolved service-inactive")
+
+	// A crash loop that every run happens to see starting.
+	unit = starting
+	s.want(t, "starting", "")
+	s.want(t, "still starting", "firing service-inactive")
+	s.want(t, "and again", "")
+	unit = ""
+	s.want(t, "fixed", "resolved service-inactive")
+}
+
+// fullDisk cannot write below /var.
+type fullDisk struct {
+	*host.Fake
+	full bool
+}
+
+func (d *fullDisk) WriteFile(path string, data []byte, opt host.FileOptions) (host.Change, error) {
+	if d.full && strings.HasPrefix(path, "/var/") {
+		return host.Change{}, syscall.ENOSPC
+	}
+	return d.Fake.WriteFile(path, data, opt)
+}
+
+func TestRunnerFullDiskSendsOnce(t *testing.T) {
+	s := newSession(t)
+	disk := &fullDisk{Fake: s.fake}
+	s.runner.Host = disk
+	s.want(t, "healthy", "")
+	disk.full = true
+	s.set(func(f *relayFixture) { f.active = false })
+	for i, want := range []string{"firing service-inactive", "", ""} {
+		if got, err := s.run(t); got != want || !errors.Is(err, syscall.ENOSPC) {
+			t.Errorf("full disk, run %d: sent %q (err %v), want %q", i+1, got, err, want)
+		}
+	}
+	disk.full = false
+	s.want(t, "space again", "")
+	s.set(func(f *relayFixture) { f.active = true })
+	s.want(t, "tor is back", "resolved service-inactive")
+	s.want(t, "the older copy in /run is ignored", "")
+}
+
+func TestBridgeFingerprintStaysOnTheHost(t *testing.T) {
+	f := newRelayFixture(t)
+	hashed, err := onionoo.HashFingerprint(testFP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var queries []string
+	oo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		queries = append(queries, r.URL.String())
+		fmt.Fprintf(w, `{"relays":[],"bridges":[{"nickname":"MyRelay","hashed_fingerprint":%q,"running":false}]}`, hashed)
+	}))
+	defer oo.Close()
+	f.onionoo = onionoo.Client{HTTP: oo.Client(), Base: oo.URL}
+	f.fake.Files["/etc/tor/torrc"] = []byte("Nickname MyRelay\nORPort 9001\nBridgeRelay 1\nServerTransportPlugin obfs4 exec /usr/bin/obfs4proxy\nServerTransportListenAddr obfs4 0.0.0.0:9001\nExtORPort auto\n")
+	f.fake.Files["/usr/bin/obfs4proxy"] = []byte("bin")
+
+	in := f.gather(t, testNow, false)
+	if q := strings.Join(queries, " "); q == "" || strings.Contains(q, testFP) {
+		t.Errorf("asked Tor Metrics for %q", q)
+	}
+	r := Runner{Config: DefaultConfig()}
+	for name, m := range map[string]Message{"run": r.message(in, nil), "test": r.message(Identify(f.fake, ""), nil)} {
+		if m.Fingerprint != hashed {
+			t.Errorf("%s: message names %q, want the hashed %q", name, m.Fingerprint, hashed)
+		}
+	}
+	if got := (&follow{cfg: DefaultConfig()}).run(in); got != "firing directory-not-running" {
+		t.Errorf("bridge that is not running: sent %q", got)
 	}
 }

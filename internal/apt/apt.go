@@ -29,10 +29,14 @@ const DefaultLockTimeout = 5 * time.Minute
 // env is the environment for every apt-get run: no debconf prompts, no
 // needrestart dialog, no apt-listchanges pager.
 var env = []string{
+	"LC_ALL=C", // hintFor matches English messages
 	"DEBIAN_FRONTEND=noninteractive",
 	"NEEDRESTART_MODE=a",
 	"APT_LISTCHANGES_FRONTEND=none",
 }
+
+// listsLockPoll is how often Update retries while another apt-get update runs.
+var listsLockPoll = 3 * time.Second
 
 // packageRE matches Debian package names (Debian Policy 5.6.7).
 var packageRE = regexp.MustCompile(`^[a-z0-9][a-z0-9+.-]+$`)
@@ -165,7 +169,27 @@ func (c Client) aptGet(ctx context.Context, op string, pkgs []string, onProgress
 			}
 		},
 	}
-	res, err := c.Host.Stream(ctx, cmd, onLine)
+	runCtx := ctx
+	if op != "update" {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// Never SIGKILL apt-get while dpkg unpacks or configures. Ctrl+C
+		// still reaches apt-get itself, which stops at a safe point.
+		runCtx = context.WithoutCancel(ctx)
+	}
+	res, err := c.Host.Stream(runCtx, cmd, onLine)
+	// apt waits for the dpkg lock itself, but not for the lists lock that
+	// apt-daily holds after boot.
+	for deadline := time.Now().Add(time.Duration(c.lockSeconds()) * time.Second); op == "update" && err != nil &&
+		strings.Contains(res.Output, "lists/lock") && time.Now().Before(deadline); {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(listsLockPoll):
+		}
+		res, err = c.Host.Stream(runCtx, cmd, onLine)
+	}
 	if err == nil {
 		return nil
 	}

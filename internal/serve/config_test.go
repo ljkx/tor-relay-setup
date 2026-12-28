@@ -228,6 +228,11 @@ func TestWriteAndReadConfigFile(t *testing.T) {
 	if err := WriteConfig(h2, path, []byte("x")); err != nil || h2.Modes["/etc/tor-relay-setup"] != 0 {
 		t.Errorf("existing directory changed: %v %v", h2.Modes, err)
 	}
+	// Root edits the file, but it stays the service user's.
+	h.Owners[path] = "tor-relay-monitor"
+	if err := WriteConfig(h, path, []byte("x = 2\n")); err != nil || h.Owners[path] != "tor-relay-monitor" {
+		t.Errorf("owner %q %v", h.Owners[path], err)
+	}
 }
 
 func TestExampleConfigParses(t *testing.T) {

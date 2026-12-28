@@ -37,11 +37,14 @@ Usage:
         services, scrape health, Grafana URL (or the tunnel command) and the SSH key
         relays must authorize
   tor-relay-setup monitor uninstall [--purge]
-        stop the stack; --purge also removes the packages it installed, Grafana's
-        database, the metrics history and the monitoring SSH key
+        stop the stack; --purge also removes the packages it installed with their
+        data (Grafana's database, the metrics history) and the monitoring SSH key
 
 On each relay, let the management server probe it (prints what to add on the server):
   tor-relay-setup fleet authorize --key 'ssh-ed25519 AAAA… tor-relay-monitor@HOST' [--from IP]
+
+Running install again keeps the options of the previous install that you do not
+set (domain, e-mail, inventory, fleet path, administrator).
 
 Flags:
   --domain NAME      DNS name for Grafana; Caddy gets a Let's Encrypt certificate for it
@@ -126,6 +129,7 @@ func (l *listFlag) Set(v string) error {
 
 // Seams for tests.
 var (
+	monitorHost = host.NewLocal
 	detectFacts = func(ctx context.Context, h host.Host) (system.Facts, error) { return system.Detect(ctx, h, nil) }
 	newPlanEnv  = func(h host.Host, f system.Facts) *plan.Env {
 		return &plan.Env{Host: h, Facts: f, HTTP: &http.Client{Timeout: 30 * time.Second}, Now: time.Now}
@@ -200,7 +204,7 @@ func monitorCmd(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	local := host.NewLocal()
+	local := monitorHost()
 	var h host.Host = local
 	if *dryRun {
 		h = host.NewDryRun(local)
@@ -228,6 +232,18 @@ func monitorCmd(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	// Without the record, install would reset options and uninstall would
+	// not know what is its own, so neither guesses.
+	prev, err := monitor.ReadState(h)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: read what monitor install recorded (as root): %v\n", err)
+		return 1
+	}
+	if sub == "uninstall" && !prev.Installed() {
+		fmt.Fprintln(stderr, "error: nothing to uninstall: monitor install has no record of a run on this server ("+monitor.StatePath+"). "+
+			"If an older version stopped halfway, finish that with monitor install first")
+		return 1
+	}
 	facts, err := detectFacts(ctx, h)
 	if err != nil {
 		fmt.Fprintln(stderr, "error:", err)
@@ -245,7 +261,6 @@ func monitorCmd(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return 1
 		}
 		// The mode is explicit (--local or --domain) or the recorded one.
-		prev, _ := monitor.ReadState(h)
 		isLocal := monitor.LocalMode(prev, *localMode, set["domain"])
 		if isLocal && !set["fleet-path"] {
 			fp = ""
@@ -253,10 +268,12 @@ func monitorCmd(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		if isLocal && !*localMode {
 			fmt.Fprintln(stdout, "Keeping local mode from the previous install (monitor install --domain NAME switches to public mode).")
 		}
-		in, err := monitor.NewInstall(monitor.Options{
+		opt := monitor.Options{
 			Local: isLocal, Domain: *domain, Email: *email, Inventory: *inventory, FleetPath: fp, AdminUser: *adminUser,
 			Executable: exe, Version: buildVersion(), RotateToken: *rotate,
-		}, facts)
+		}
+		opt.KeepRecorded(prev, set)
+		in, err := monitor.NewInstall(opt, facts)
 		if err != nil {
 			fmt.Fprintln(stderr, "error:", err)
 			return 2
@@ -281,12 +298,11 @@ func monitorCmd(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stdout, l)
 		}
 	case "uninstall":
-		st, _ := monitor.ReadState(h)
 		run.Title = "Remove the monitoring stack"
 		if *purge {
 			run.Title += " and its data"
 		}
-		if err := run.Run(ctx, monitor.UninstallSteps(st, *purge), newPlanEnv(h, facts)); err != nil {
+		if err := run.Run(ctx, monitor.UninstallSteps(prev, *purge), newPlanEnv(h, facts)); err != nil {
 			return reportRunError(err, stderr)
 		}
 	}

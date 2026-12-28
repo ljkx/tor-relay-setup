@@ -1,12 +1,14 @@
 package alert
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/ljkx/tor-relay-setup/internal/metrics"
+	"github.com/ljkx/tor-relay-setup/internal/onionoo"
 	"github.com/ljkx/tor-relay-setup/internal/status"
 	"github.com/ljkx/tor-relay-setup/internal/torproject"
 )
@@ -38,8 +40,9 @@ type Input struct {
 type Evaluation struct {
 	Alerts []Alert
 	// Unknown lists alert ID prefixes whose condition could not be checked
-	// this run (Tor Metrics or the MetricsPort did not answer). Plan keeps
-	// their previous state instead of reporting them resolved.
+	// this run (Tor Metrics or the MetricsPort did not answer), or that a
+	// worse alert replaces. Plan keeps their previous state instead of
+	// reporting them resolved.
 	Unknown []string
 	// Observed is what the next run compares against.
 	Observed Observed
@@ -48,10 +51,16 @@ type Evaluation struct {
 // Observed is the part of State that records observations rather than
 // notifications.
 type Observed struct {
-	Sample    *metrics.Sample         `json:"sample,omitempty"`
-	Flags     []string                `json:"flags,omitempty"`
-	Published bool                    `json:"published,omitempty"`
-	Overload  map[string]OverloadMark `json:"overload,omitempty"`
+	Sample *metrics.Sample `json:"sample,omitempty"`
+	// Window is the sample that began the current onionskinWindow.
+	Window    *metrics.Sample `json:"window,omitempty"`
+	Flags     []string        `json:"flags,omitempty"`
+	Published bool            `json:"published,omitempty"`
+	// Fingerprint is the relay Flags and Published belong to.
+	Fingerprint string                  `json:"fingerprint,omitempty"`
+	Overload    map[string]OverloadMark `json:"overload,omitempty"`
+	// Settling is true when the tor unit was between states.
+	Settling bool `json:"settling,omitempty"`
 }
 
 // OverloadMark remembers the last time an overload signal fired.
@@ -69,6 +78,9 @@ const (
 	prefixAccounting = "accounting-"
 	idUpdate         = "tor-update"
 )
+
+// onionskinWindow is the period over which tor judges dropped onionskins.
+const onionskinWindow = 6 * time.Hour
 
 // Evaluate turns observations into the alerts firing now. prev supplies
 // the earlier observations: the MetricsPort baseline for overload deltas,
@@ -90,6 +102,8 @@ func Evaluate(in Input, prev Observed, cfg Config) Evaluation {
 
 	// Local health, the same checks as `status`.
 	switch {
+	case r.Tor.TimedOut:
+		ev.Unknown = append(ev.Unknown, "tor-missing", "tor-unsupported")
 	case !r.Tor.Installed:
 		add(Alert{ID: "tor-missing", Severity: Critical, Title: "tor is not installed",
 			Body: "The tor binary does not run, so the relay is offline. Reinstall it: sudo tor-relay-setup apply --config <relay.toml>, or apt install tor."})
@@ -97,16 +111,29 @@ func Evaluate(in Input, prev Observed, cfg Config) Evaluation {
 		add(Alert{ID: "tor-unsupported", Severity: Critical, Title: "tor " + r.Tor.Version + " is no longer supported",
 			Body: "Tor " + r.Tor.Version + " is older than " + torproject.MinVersion + "; directory authorities reject relays running it. Upgrade tor from the Tor Project repository (apt update && apt install tor)."})
 	}
-	if !r.Service.Active {
+	ev.Observed.Settling = r.Service.Settling
+	switch {
+	case r.Service.Settling && !prev.Settling:
+		// Most likely a restart. A unit still not up at the next run is down.
+		ev.Unknown = append(ev.Unknown, "service-inactive", "orport-not-listening", "metricsport-down")
+	case !r.Service.Active:
 		add(Alert{ID: "service-inactive", Severity: Critical, Title: unit + " is not running",
 			Body: "The tor service is not active, so the relay is offline. Look at: systemctl status " + unit + "; journalctl -u " + unit + " -n 50"})
-	} else if !r.Listener.IPv4 && !r.Listener.IPv6 && r.Relay.ORPort > 0 {
+	case !r.Listener.IPv4 && !r.Listener.IPv6 && r.Relay.ORPort > 0:
 		add(Alert{ID: "orport-not-listening", Severity: Critical, Title: fmt.Sprintf("nothing listens on ORPort %d", r.Relay.ORPort),
 			Body: "tor runs but has not opened its ORPort; it may still be starting, or it failed to bind. Check: journalctl -u " + unit + " -n 50"})
 	}
-	if r.Reachability.Failed && !r.Reachability.IPv4 {
-		add(Alert{ID: "orport-unreachable", Severity: Critical, Title: "the ORPort is not reachable from outside",
-			Body: fmt.Sprintf("Tor's self-test could not confirm that ORPort %d is reachable from the internet, so the relay will not be published. Check the firewall (and any provider firewall) allows inbound TCP %d, and that the address in torrc is the public one.", r.Relay.ORPort, r.Relay.ORPort)})
+	switch verdict, _ := r.ReachabilityVerdict(); verdict {
+	case status.ReachNo:
+		over := ""
+		if f := r.Reachability.FailedFamily; f != "" {
+			over = " over " + f
+		}
+		add(Alert{ID: "orport-unreachable", Severity: Critical, Title: "the ORPort is not reachable from outside" + over,
+			Body: fmt.Sprintf("Tor's self-test could not confirm that ORPort %d is reachable from the internet%s, so the relay will not be published. Check the firewall (and any provider firewall) allows inbound TCP %d, and that the address in torrc is the public one.", r.Relay.ORPort, over, r.Relay.ORPort)})
+	case status.ReachUnknown:
+		// tor restarted and has not tested yet, or the notice is too old.
+		ev.Unknown = append(ev.Unknown, "orport-unreachable")
 	}
 	if len(r.Family.MissingKeys) > 0 {
 		add(Alert{ID: "family-key-missing", Severity: Warning, Title: "family key missing",
@@ -152,15 +179,23 @@ func Evaluate(in Input, prev Observed, cfg Config) Evaluation {
 // Relay Search's overload mark.
 func evalDirectory(ev *Evaluation, in Input, prev Observed, cfg Config) {
 	r := in.Report
+	if fp := r.Relay.Fingerprint; fp != "" && prev.Fingerprint != "" && fp != prev.Fingerprint {
+		prev.Published, prev.Flags = false, nil // new identity keys: a new relay
+	}
 	ev.Observed.Published = prev.Published
 	ev.Observed.Flags = prev.Flags
+	ev.Observed.Fingerprint = cmp.Or(r.Relay.Fingerprint, prev.Fingerprint)
 	if r.Relay.Fingerprint == "" || r.DirectoryError != "" {
 		ev.Unknown = append(ev.Unknown, prefixDirectory)
 		return
 	}
 	d := r.Directory
+	if b := r.BridgeDirectory; b != nil {
+		d = &onionoo.Relay{Running: b.Running, Flags: b.Flags, OverloadGeneral: b.OverloadGeneral()}
+	}
 	if d == nil {
 		if prev.Published {
+			ev.Unknown = append(ev.Unknown, "directory-not-running") // replaced, not resolved
 			ev.Alerts = append(ev.Alerts, Alert{ID: "directory-missing", Severity: Critical, Title: "the relay dropped out of the consensus",
 				Body: "Tor Metrics listed this relay before but no longer does, so clients cannot use it. Check that tor runs, that the ORPort is reachable, and tor's log for directory authority errors."})
 		}
@@ -214,6 +249,7 @@ func evalOverload(ev *Evaluation, in Input, prev Observed, cfg Config) {
 	if in.Sample == nil {
 		ev.Observed.Sample = prev.Sample
 		ev.Observed.Overload = nilIfEmpty(marks)
+		ev.Observed.Window = prev.Window
 		if in.Report.Relay.MetricsPort != "" {
 			ev.Unknown = append(ev.Unknown, prefixOverload)
 		}
@@ -224,9 +260,22 @@ func evalOverload(ev *Evaluation, in Input, prev Observed, cfg Config) {
 	if prev.Sample != nil {
 		base = *prev.Sample
 	}
+	window := prev.Window
+	if window == nil || in.Sample.At.Sub(window.At) >= onionskinWindow {
+		window = &base
+	}
+	if !window.At.IsZero() {
+		ev.Observed.Window = window
+	}
 	o := metrics.AssessOverload(base, *in.Sample)
 	findings := map[string]metrics.Finding{}
 	for _, f := range o.Findings {
+		if f.Signal == metrics.SignalOnionskinsDropped {
+			// One run sees too few requests to judge the share of drops.
+			if w, ok := metrics.AssessOverload(*window, *in.Sample).Find(f.Signal); ok {
+				f = w
+			}
+		}
 		// Within the hold period the severity only goes up, so a quieter
 		// window does not silently downgrade an open alert.
 		sev := max(overloadSeverity(f), marks[string(f.Signal)].Severity)
@@ -295,12 +344,21 @@ func evalAccounting(ev *Evaluation, in Input, cfg Config) {
 	usage := fmt.Sprintf("%s of %s used (%.0f%%, AccountingRule %s); the period ends %s.", metrics.FormatBytes(a.Used), metrics.FormatBytes(a.Max), pct, a.Rule, end)
 	switch {
 	case a.Exhausted():
+		ev.Unknown = append(ev.Unknown, prefixAccounting+"high", prefixAccounting+"runs-out") // replaced, not resolved
 		ev.Alerts = append(ev.Alerts, Alert{ID: prefixAccounting + "exhausted", Severity: Critical, Title: "AccountingMax is used up: tor hibernates",
 			Body: usage + " Tor stops relaying until the next period. Raise AccountingMax if the provider allows it."})
 	case pct >= float64(cfg.AccountingThreshold):
+		ev.Unknown = append(ev.Unknown, prefixAccounting+"runs-out")
 		ev.Alerts = append(ev.Alerts, Alert{ID: prefixAccounting + "high", Severity: Warning, Title: fmt.Sprintf("%.0f%% of AccountingMax used", pct),
 			Body: usage + accountingProjection(*a)})
-	case a.RunsOut():
+	case a.RunsOut() && in.Now.Sub(a.PeriodStart) >= a.PeriodEnd.Sub(a.PeriodStart)/10:
+		// Before that, one busy hour decides the average pace. Within 2% of the
+		// limit the projection crosses it back and forth every day: an open
+		// alert stays open, but none is raised.
+		if a.Projected <= a.Max+a.Max/50 {
+			ev.Unknown = append(ev.Unknown, prefixAccounting+"runs-out")
+			return
+		}
 		ev.Alerts = append(ev.Alerts, Alert{ID: prefixAccounting + "runs-out", Severity: Warning, Title: "AccountingMax will run out before the period ends",
 			Body: usage + accountingProjection(*a)})
 	}
