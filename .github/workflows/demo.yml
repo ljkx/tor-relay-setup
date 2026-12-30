@@ -30,7 +30,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
 
@@ -41,20 +41,20 @@ jobs:
           echo "${GITHUB_WORKSPACE}/bin" >> "$GITHUB_PATH"
 
       - name: Record the setup wizard
-        uses: charmbracelet/vhs-action@f6d7db07a432fcd3b06772628d36a57f96d95dcf # v2.1.1
+        uses: charmbracelet/vhs-action@0aaf74bab0f8f2acdeb31659800925cce8923073 # v3.0.0
         with:
           version: v0.12.1
           path: docs/demo/setup.tape
           install-fonts: true
 
       - name: Record the operator console
-        uses: charmbracelet/vhs-action@f6d7db07a432fcd3b06772628d36a57f96d95dcf # v2.1.1
+        uses: charmbracelet/vhs-action@0aaf74bab0f8f2acdeb31659800925cce8923073 # v3.0.0
         with:
           version: v0.12.1
           path: docs/demo/console.tape
 
       - name: Upload recordings
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: demo-gifs
           path: docs/assets/*.gif
